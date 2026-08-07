@@ -7,6 +7,16 @@ name: Release
 on:
   release:
     types: [published]
+  # Rehearsal. Runs everything except the upload, and additionally performs the
+  # OIDC handshake against PyPI so a misconfigured trusted publisher is found
+  # here rather than during a release that cannot be retried (PyPI never allows
+  # re-uploading a version).
+  #
+  # The rehearsal has to live in *this* file: PyPI matches the workflow
+  # filename as part of the OIDC claims, so a check run from any other workflow
+  # would be answered "no matching publisher" whether or not the real
+  # configuration is correct.
+  workflow_dispatch:
 
 jobs:
   # A tag can be pushed from a commit that never went through CI, and the
@@ -71,6 +81,7 @@ jobs:
           twine check dist/*
 
       - name: Verify the built artifacts match the tag
+        if: github.event_name == 'release'
         run: |
           # A release built from a commit whose version was never bumped would
           # otherwise fail at upload time with a confusing "file already
@@ -81,5 +92,30 @@ jobs:
           echo "tag=$tag built=$built"
           test "$tag" = "$built"
 
+      - name: Rehearse the trusted-publishing handshake
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          # Exactly what the publish action does to authenticate, stopping
+          # before the upload. The minted token is never printed and expires in
+          # minutes.
+          set -euo pipefail
+          oidc=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=pypi" | jq -r '.value')
+          echo "--- claims PyPI matches on ---"
+          echo "$oidc" | cut -d. -f2 | tr '_-' '/+' \
+            | awk '{ while (length($0) % 4) $0 = $0 "="; print }' \
+            | base64 -d 2>/dev/null \
+            | jq '{repository, workflow_ref, environment, repository_owner}'
+          code=$(curl -sS -o /tmp/resp.json -w '%{http_code}' \
+            -X POST https://pypi.org/_/oidc/mint-token -d "{\"token\":\"$oidc\"}")
+          if [ "$code" = "200" ] && jq -e '.token' /tmp/resp.json >/dev/null 2>&1; then
+            echo "PyPI accepted the exchange — a real release would upload."
+          else
+            echo "::error::PyPI rejected the exchange (HTTP $code)"
+            jq '.' /tmp/resp.json 2>/dev/null || cat /tmp/resp.json
+            exit 1
+          fi
+
       - name: Publish to PyPI
+        if: github.event_name == 'release'
         uses: pypa/gh-action-pypi-publish@release/v1
