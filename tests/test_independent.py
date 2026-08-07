@@ -165,36 +165,45 @@ def test_shared_connection_pool_is_rejected(engine_kwargs, expected):
     than left to produce a wrong answer no error ever points at.
     """
     shared_engine = create_engine("sqlite://", **engine_kwargs)
-    reset()
-    configure(session_factory=sessionmaker(bind=shared_engine))
+    try:
+        reset()
+        configure(session_factory=sessionmaker(bind=shared_engine))
 
-    @independent_transaction
-    def fn(session):
-        pass
+        @independent_transaction
+        def fn(session):
+            pass
 
-    with pytest.raises(ConfigurationError) as exc:
-        fn()
-    message = str(exc.value)
-    assert expected in message
-    # The message has to name a way out, not just the diagnosis.
-    assert "file-backed" in message
+        with pytest.raises(ConfigurationError) as exc:
+            fn()
+        message = str(exc.value)
+        assert expected in message
+        # The message has to name a way out, not just the diagnosis.
+        assert "file-backed" in message
+    finally:
+        # Left open, the driver connection is closed by the garbage collector
+        # instead, and sqlite3's ResourceWarning then fails an unrelated test
+        # under filterwarnings = ["error"].
+        shared_engine.dispose()
 
 
 def test_a_pool_that_gives_its_own_connection_is_accepted(tmp_path):
     """The mirror of the test above: the rejection must be about connection
     sharing specifically, not about SQLite."""
     file_engine = create_engine(f"sqlite:///{tmp_path}/ok.db")
-    Base.metadata.create_all(file_engine)
-    reset()
-    configure(session_factory=sessionmaker(bind=file_engine))
+    try:
+        Base.metadata.create_all(file_engine)
+        reset()
+        configure(session_factory=sessionmaker(bind=file_engine))
 
-    @independent_transaction
-    def fn(session):
-        session.add(Order(label="fine"))
+        @independent_transaction
+        def fn(session):
+            session.add(Order(label="fine"))
 
-    fn()
-    with sessionmaker(bind=file_engine)() as check:
-        assert check.query(Order).count() == 1
+        fn()
+        with sessionmaker(bind=file_engine)() as check:
+            assert check.query(Order).count() == 1
+    finally:
+        file_engine.dispose()
 
 
 def test_configuration_error_names_scoped_session_and_the_fix():

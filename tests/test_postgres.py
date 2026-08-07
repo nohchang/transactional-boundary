@@ -24,11 +24,24 @@ def pg_factory():
     engine = create_engine(POSTGRES_URL)
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
-    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    maker = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    # Hands out tracked sessions and closes them all afterwards, for the same
+    # reason tests/conftest.py does -- see the note there. Here it matters
+    # twice over: an unclosed session left "idle in transaction" also blocks
+    # the DROP TABLE below.
+    handed_out = []
+
+    def factory():
+        session = maker()
+        handed_out.append(session)
+        return session
+
     reset()
     configure(session_factory=factory)
     yield factory
     reset()
+    for session in handed_out:
+        session.close()
     # Every session a test opens must be closed. One left "idle in transaction"
     # holds ACCESS SHARE on these tables and DROP TABLE waits behind it — on
     # PostgreSQL that hangs the suite with no message. sqlite never showed this

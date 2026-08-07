@@ -50,4 +50,30 @@ def engine(tmp_path):
 
 @pytest.fixture
 def session_factory(engine):
-    return sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    """A factory that closes every session it hands out.
+
+    Tests assert against a throwaway session all over the place --
+    ``session_factory().query(Order).count()`` -- and never close it. Against
+    the old in-memory engine that was harmless: one shared connection for the
+    whole suite. On a file-backed engine each of those holds its own
+    connection until the garbage collector reaches it, and sqlite3 emits a
+    ResourceWarning when it does. ``filterwarnings = ["error"]`` turns that
+    into a failure, and because it surfaces from ``gc.collect()`` it is
+    attributed to whichever test happened to be running at the time -- almost
+    never the one that leaked, and only on interpreters whose GC timing
+    exposes it (3.13 did; 3.11 and 3.12 did not).
+
+    Closing them here keeps the terse assertions and removes the leak, rather
+    than making every call site manage a session it only needs for one query.
+    """
+    maker = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    handed_out = []
+
+    def factory():
+        session = maker()
+        handed_out.append(session)
+        return session
+
+    yield factory
+    for session in handed_out:
+        session.close()
