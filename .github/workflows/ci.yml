@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install
+        run: pip install -e ".[dev]"
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Test
+        env:
+          TXBOUND_POSTGRES_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/postgres
+        run: pytest -q
+
+      - name: Verify PostgreSQL tests actually ran
+        env:
+          TXBOUND_POSTGRES_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/postgres
+        run: |
+          # Do not depend on the Actions default shell flags: if pytest fails
+          # but tee succeeds, the pipeline must still fail.
+          set -o pipefail
+          # sqlite silently false-passes the savepoint contract, so a skipped
+          # postgres suite must fail the build rather than look green.
+          pytest tests/test_postgres.py -q --no-header -rN | tee /tmp/pg.txt
+          grep -qE '[0-9]+ passed' /tmp/pg.txt
+          ! grep -q 'skipped' /tmp/pg.txt
+
+      - name: Verify the combination matrices actually ran
+        run: |
+          # tests/test_matrix.py is generated from itertools.product, so an
+          # axis emptied by accident would produce zero parametrized cases and
+          # still report green. test_the_matrices_did_not_shrink asserts the
+          # sizes, and this asserts the file itself was collected at all.
+          set -o pipefail
+          pytest tests/test_matrix.py -q --no-header -rN | tee /tmp/matrix.txt
+          grep -qE '1[0-9][0-9] passed' /tmp/matrix.txt
+          ! grep -q 'skipped' /tmp/matrix.txt
+
+      - name: Verify the typing contract actually ran
+        run: |
+          # tests/test_typing.py skips itself when mypy is missing, and a
+          # silent skip on "the decorators keep their signatures" would let
+          # a py.typed package quietly go back to erasing its users' types.
+          set -o pipefail
+          pytest tests/test_typing.py -q --no-header -rN | tee /tmp/typing.txt
+          grep -qE '[0-9]+ passed' /tmp/typing.txt
+          ! grep -q 'skipped' /tmp/typing.txt
+
+      - name: Dogfood the checker
+        run: |
+          set -o pipefail
+          # The package's own pyproject configures no scan roots (a library
+          # holds no app code). That run must NOT report a pass: a check that
+          # walked zero files is the permanently-green gate this package
+          # exists to prevent, so it exits 1 and says so.
+          if python -m txbound.check > /tmp/selfrun.txt 2>&1; then
+            echo "checker reported success on a run that scanned nothing"
+            cat /tmp/selfrun.txt
+            exit 1
+          fi
+          grep -q 'NOT a pass' /tmp/selfrun.txt
+          # Then prove the checker actually *checks*: generate a one-file app
+          # with a known violation and require the run to fail naming it --
+          # otherwise this step would scan nothing and stay green forever.
+          mkdir -p /tmp/checker-probe/app
+          printf '[tool.txbound.check]\nscan_roots = ["app"]\n' > /tmp/checker-probe/pyproject.toml
+          printf 'from sqlalchemy.orm import Session\ndef work(session: Session):\n    session.add(object())\n' > /tmp/checker-probe/app/svc.py
+          if txbound-check --root /tmp/checker-probe --list > /tmp/probe.txt; then
+            echo "checker passed a project with a known violation"
+            exit 1
+          fi
+          grep -q missing-boundary /tmp/probe.txt
