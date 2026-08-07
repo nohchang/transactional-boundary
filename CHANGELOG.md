@@ -6,6 +6,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-08-07
+
+### Added
+
+- `# txbound: ignore[rule-name]` suppresses one rule on one line. Until now
+  the only escape from a false positive was `exempt_roots`, which switches
+  every rule off for a whole directory — silencing the rules that were right
+  along with the one that was wrong, for every file added to that directory
+  afterwards.
+
+  The rule name is required: a bare `# txbound: ignore` is reported rather
+  than honoured, because it would also silence rules added in later releases.
+  A trailing comment covers its own line and nothing else; a comment written
+  on a line of its own also covers the line below it, which is what makes a
+  multi-line statement suppressible.
+
+  An ignore that suppresses nothing is reported as `unused-ignore`, so a
+  comment left behind after the code was fixed cannot leave that line
+  unchecked while reading as handled. An ignore whose rule never ran over
+  that file — unconfigured, outside the rule's roots, or a file that did not
+  parse — is reported with that reason instead, and kept rather than deleted:
+  it may be excusing a violation that reappears the moment the rule runs.
+
+  Applied centrally, so every rule — including any added later — is
+  suppressible with nothing to remember.
+
 ## [0.1.1] — 2026-08-07
 
 ### Fixed
@@ -80,6 +106,7 @@ First public release.
 - Decorating a generator function raises at import time — the boundary would
   close before the body ever ran.
 
-[Unreleased]: https://github.com/nohchang/transactional-boundary/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/nohchang/transactional-boundary/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/nohchang/transactional-boundary/releases/tag/v0.2.0
 [0.1.1]: https://github.com/nohchang/transactional-boundary/releases/tag/v0.1.1
 [0.1.0]: https://github.com/nohchang/transactional-boundary/releases/tag/v0.1.0

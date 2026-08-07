@@ -317,6 +317,7 @@ python -m txbound.check          # or: txbound-check
 | 5 | `raw-connection` | `engine.connect()` / `session.connection()` — 세션을 우회해 런타임 가드에 보이지 않는다 | — |
 | 6 | `swallow-in-boundary` | 쓰기 경계 안에서 DB 예외를 삼킨다 (세션이 오염된 채 남는다; *savepoint* 를 둘러싼 삼킴은 안전하며 면제된다) | — |
 | 7 | `async-boundary` | `async def` 에 경계 데코레이터가 붙어 있다 | — |
+| — | `unused-ignore` | 아무것도 억제하지 않거나 규칙 이름을 지정하지 않은 ignore | — |
 
 규칙 1 과 5–7 은 설정이 필요 없지만 *파일* 은 필요하다. 루트를 하나도
 설정하지 않으면 체커는 아무 파일도 훑지 않으므로, 통과를 출력하는 대신
@@ -337,6 +338,24 @@ exempt_roots = ["myapp/migrations"]     # suppression — applies to every rule
 extra_write_methods = []                # rule 2: custom query-builder write methods
 unresolved_allowlist = []               # receivers confirmed not to be DB sessions
 ```
+
+어떤 한 줄이든 규칙 하나를 지정해 예외 처리할 수 있다:
+
+```python
+session.commit()  # txbound: ignore[manual-session-control] — 워커가 소유한 세션
+```
+
+규칙 이름은 필수다. 규칙 이름 없는 `# txbound: ignore` 는 이후 릴리스에서 추가될
+규칙까지 덮어버리므로, 적용되지 않고 보고된다. 줄 끝에 붙인 주석은 그 줄에만
+적용되고, 한 줄을 통째로 차지한 주석은 바로 아랫줄까지 적용된다 — 여러 줄에
+걸친 문장을 예외 처리할 수 있는 건 이 때문이다.
+
+아무것도 억제하지 않은 ignore 는 그 자체가 `unused-ignore` 로 보고된다 — 오타이거나
+알 수 없는 규칙 이름, 절대 억제될 수 없는 이름, 아니면 예외 처리하던 코드가
+고쳐진 뒤에도 남은 주석이다. 다만 지정한 규칙이 그 파일에 아예 돌지 않은
+경우 — 설정되지 않았거나 그 규칙이 훑는 루트 밖에 있는 파일 — 에는 그 사실을
+알리고 주석을 지우지 말라고 안내한다. 그 줄이 검사되지 않은 건 주석이 죽어서가
+아니라 규칙이 꺼져 있어서다.
 
 `--list` 는 위반을 한 줄에 하나씩 출력하고 위반이 있으면 1 로 종료한다 —
 사람용 포맷과 기계용 포맷 어느 쪽이든 빌드를 실패시킨다. pre-commit:

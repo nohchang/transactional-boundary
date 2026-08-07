@@ -48,6 +48,8 @@ import ast
 from pathlib import Path
 
 from ._settings import Settings
+from ._suppression import Suppressions
+from ._suppression import parse as parse_suppressions
 
 SESSION = "session"
 ENGINE = "engine"
@@ -150,7 +152,39 @@ RULE_SUMMARY: dict[str, str] = {
     "unresolved-receiver": "cannot determine whether this receiver is a session",
     "parse-error": "the file could not be parsed",
     "config-error": "the configuration points at nothing",
+    "unused-ignore": "an ignore comment that suppresses nothing",
 }
+
+# Every rule id a suppression comment may name. Derived from RULE_SUMMARY so a
+# rule added later is spellable in an ignore without a second list to update.
+_KNOWN_RULES = frozenset(RULE_SUMMARY) - {"unused-ignore"}
+
+# Suppression does not apply to these. ``unused-ignore`` is excluded so the
+# report that keeps suppressions honest cannot be switched off by the very
+# mechanism it polices; the other two are not tied to a line of application
+# code that a comment could sit on.
+_UNSUPPRESSABLE = frozenset({"unused-ignore", "config-error", "parse-error"})
+
+# Rule ids a suppression comment can actually have take effect. Used for the
+# "valid ids" hint on an unknown-name report, so that hint does not recommend
+# ``config-error``/``parse-error`` as suppression targets -- naming either one
+# would still do nothing, for the same reason _UNSUPPRESSABLE excludes them.
+_SUPPRESSIBLE_RULES = _KNOWN_RULES - _UNSUPPRESSABLE
+
+# The rule ids that run over every parsed file, needing no configuration --
+# rules 1, 5, 6 and 7. ``unresolved-receiver`` is reported by rules 1 and 5,
+# so it runs whenever they do. Used to build the per-file record of which
+# rules actually ran, which _apply_suppressions needs in order to tell a
+# stale ignore from one whose rule was simply switched off here.
+_CONFIG_FREE_RULE_IDS = frozenset(
+    {
+        "manual-session-control",
+        "raw-connection",
+        "unresolved-receiver",
+        "swallow-in-boundary",
+        "async-boundary",
+    }
+)
 
 
 class Violation:
@@ -1224,6 +1258,193 @@ def check_unguarded_session(
     return out
 
 
+def _apply_suppressions(
+    violations: list[Violation],
+    suppressions: dict[str, Suppressions],
+    rules_run: dict[str, frozenset[str] | None],
+) -> list[Violation]:
+    """Drop suppressed violations, then report the comments that earned no keep.
+
+    Applied here rather than inside each check so that no rule function knows
+    suppression exists -- and so a rule added later is suppressible the day it
+    lands, with nothing to remember.
+
+    ``rules_run`` maps each scanned file to the rule ids that actually ran over
+    it, or to ``None`` when the file never parsed. Without it, "this ignore
+    suppressed nothing, delete it" is advice that destroys working
+    suppressions: an ignore naming a rule that was switched off for this file
+    -- unconfigured, or the file is outside the rule's roots -- suppressed
+    nothing only because there was no analysis to opt out of. Deleting it and
+    then switching the rule on resurrects exactly the violation it excused.
+    Every key in ``suppressions`` has an entry here; :func:`collect` fills both
+    in the same pass.
+    """
+    kept: list[Violation] = []
+    for violation in violations:
+        found = suppressions.get(violation.path)
+        if (
+            found is not None
+            and violation.rule not in _UNSUPPRESSABLE
+            and found.allows(violation.line, violation.rule)
+        ):
+            continue
+        kept.append(violation)
+
+    for rel, found in suppressions.items():
+        ran = rules_run[rel]
+        for line, rule in found.unused():
+            if rule not in RULE_SUMMARY:
+                # The name is not a rule id at all -- most likely a typo, so
+                # point at the ids that are actually spellable *and* capable
+                # of taking effect (see _SUPPRESSIBLE_RULES above).
+                kept.append(
+                    Violation(
+                        rel,
+                        line,
+                        "unused-ignore",
+                        f"there is no rule named '{rule}'.",
+                        "check the spelling against the rule id in the "
+                        "violation you meant to silence.",
+                        f"valid ids: {', '.join(sorted(_SUPPRESSIBLE_RULES))}.",
+                    )
+                )
+            elif rule in _UNSUPPRESSABLE:
+                # The name is spelled correctly and is a real rule id, but it
+                # is one no ignore comment can ever silence -- telling the
+                # reader to check their spelling here would be false, since
+                # spelling was never the problem.
+                if rule == "unused-ignore":
+                    why = (
+                        "it is the report that keeps suppressions honest -- "
+                        "letting it silence itself would let a dead "
+                        "suppression hide the very warning meant to catch it."
+                    )
+                    action = (
+                        "delete this comment -- there is no way to make it "
+                        "take effect."
+                    )
+                elif rule == "parse-error":
+                    # Unlike config-error, this one does sit on a real line
+                    # of application code -- but no rule ever ran over that
+                    # file, so there is nothing here for a comment to opt
+                    # out of. Suppressing it would hide that the file went
+                    # unchecked entirely, which is worse than the noise.
+                    why = (
+                        "the file could not be parsed, so no rule ran over "
+                        "it at all -- there is no analysis here for a "
+                        "comment to opt out of."
+                    )
+                    action = (
+                        "fix the syntax error the parse-error violation "
+                        "reports, then delete this comment -- once the file "
+                        "parses, the rules run over it for the first time."
+                    )
+                else:
+                    why = (
+                        f"'{rule}' is reported against the project's "
+                        "configuration, not against a line of application "
+                        "code that a comment could sit on."
+                    )
+                    action = (
+                        "delete this comment -- there is no way to make it "
+                        "take effect."
+                    )
+                kept.append(
+                    Violation(
+                        rel,
+                        line,
+                        "unused-ignore",
+                        f"'{rule}' can never be suppressed, so this "
+                        f"ignore[{rule}] does nothing.",
+                        why,
+                        action,
+                    )
+                )
+            elif ran is None:
+                # The file never parsed, so no rule ran over it -- the same
+                # rationale the parse-error branch above gives. The comment
+                # may be excusing a real violation that only reappears once
+                # the file parses, so it must not be sent to the "delete it"
+                # message below.
+                kept.append(
+                    Violation(
+                        rel,
+                        line,
+                        "unused-ignore",
+                        f"this ignore[{rule}] suppressed nothing, but only "
+                        "because the file could not be parsed -- no rule ran "
+                        "over it at all.",
+                        "fix the syntax error the parse-error violation "
+                        "reports; the rules run over this file for the first "
+                        "time once it parses.",
+                        "keep this comment until then -- it may be excusing a "
+                        "real violation, and deleting it would bring that "
+                        "violation back.",
+                    )
+                )
+            elif rule not in ran:
+                # The rule is switched off for this file, so the line is
+                # unchecked because of the configuration, not because of the
+                # comment. Telling the reader to delete it would be wrong
+                # twice over: the comment may be correct, and following the
+                # advice hides that fact until the rule is switched on again.
+                kept.append(
+                    Violation(
+                        rel,
+                        line,
+                        "unused-ignore",
+                        f"this ignore[{rule}] suppressed nothing, because "
+                        f"'{rule}' never ran over this file.",
+                        "the rule is off here -- it is either not configured, "
+                        "or this file is outside the roots it runs over -- so "
+                        "there was no analysis for the comment to opt out of.",
+                        "keep the comment: it may be excusing a real "
+                        "violation. Delete it only once the rule runs over "
+                        "this file and still reports nothing on this line.",
+                    )
+                )
+            else:
+                kept.append(
+                    Violation(
+                        rel,
+                        line,
+                        "unused-ignore",
+                        f"this ignore[{rule}] suppressed nothing.",
+                        "delete it -- left in place it leaves this line "
+                        "unchecked for that rule while reading as handled.",
+                        "if the violation moved, put the comment on the line "
+                        "the checker now reports.",
+                    )
+                )
+        for line in found.bare():
+            kept.append(
+                Violation(
+                    rel,
+                    line,
+                    "unused-ignore",
+                    "this ignore names no rule, so it suppresses nothing.",
+                    "name the rule: # txbound: ignore[missing-boundary].",
+                    "a bare ignore would also silence rules added in later "
+                    "releases, so it is reported instead of honoured.",
+                )
+            )
+        for line in found.malformed():
+            kept.append(
+                Violation(
+                    rel,
+                    line,
+                    "unused-ignore",
+                    "this line has an ignore that is not attached to a "
+                    "txbound: marker, so it suppresses nothing.",
+                    "write each rule as its own form directly after the "
+                    "marker: # txbound: ignore[rule-a] ignore[rule-b].",
+                    "separators between them (a comma, the word 'and') end "
+                    "the suppression -- everything after is read as prose.",
+                )
+            )
+    return kept
+
+
 def collect(settings: Settings) -> list[Violation]:
     """Run the rules that need no configuration over the configured roots.
 
@@ -1307,11 +1528,21 @@ def collect(settings: Settings) -> list[Violation]:
 
     parsed: dict[str, ast.Module] = {}
     indexes: dict[str, ModuleIndex] = {}
+    # Comments are discarded by ast.parse, so the source is kept and read a
+    # second time for the ignore comments in it.
+    suppressions: dict[str, Suppressions] = {}
+    # Which rules actually ran over each file -- ``None`` for a file that
+    # never parsed. An unused ignore means something different depending on
+    # this; see _apply_suppressions.
+    rules_run: dict[str, frozenset[str] | None] = {}
     for rel, path in sorted(targets.items()):
+        source = path.read_text(encoding="utf-8")
+        suppressions[rel] = parse_suppressions(source)
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            tree = ast.parse(source)
         except SyntaxError as exc:
             out.append(Violation(rel, exc.lineno or 0, "parse-error", str(exc)))
+            rules_run[rel] = None
             continue
         parsed[rel] = tree
         indexes[rel] = ModuleIndex(tree, settings.session_factories)
@@ -1330,6 +1561,9 @@ def collect(settings: Settings) -> list[Violation]:
 
     for rel, tree in parsed.items():
         index = indexes[rel]
+        # Recorded alongside the calls below, not derived separately, so the
+        # record cannot drift from which checks this loop actually invokes.
+        ran = set(_CONFIG_FREE_RULE_IDS)
         out.extend(check_manual_session_control(rel, tree, index, settings))
         out.extend(check_raw_connection(rel, tree, index, settings))
         # Rules 6 and 7 need no configuration, so they run over every file
@@ -1346,15 +1580,20 @@ def collect(settings: Settings) -> list[Violation]:
         out.extend(check_async_boundary(rel, tree, index, settings))
         if 4 in configured:
             out.extend(check_unguarded_session(rel, tree, index, settings))
+            ran.add("unguarded-session")
         if _in_scan_scope(rel, settings):
             if 2 in configured:
                 out.extend(check_write_needs_boundary(rel, tree, index, settings))
+                ran.add("missing-boundary")
             if 3 in configured:
                 out.extend(check_independent_orm_param(rel, tree, index, settings))
+                ran.add("independent-orm-param")
+        rules_run[rel] = frozenset(ran)
 
     # Sorted by (path, line) so output does not depend on the two-pass
     # structure above -- parse errors are collected in the first pass and
     # would otherwise always sort ahead of every other violation, an
     # implementation artifact rather than something callers should rely on.
+    out = _apply_suppressions(out, suppressions, rules_run)
     out.sort(key=lambda v: (v.path, v.line))
     return out

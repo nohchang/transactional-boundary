@@ -332,6 +332,7 @@ python -m txbound.check          # or: txbound-check
 | 5 | `raw-connection` | `engine.connect()` / `session.connection()` — bypasses the session, invisible to the runtime guard | — |
 | 6 | `swallow-in-boundary` | a DB exception swallowed inside a write boundary (leaves the session poisoned; swallowing around a *savepoint* is fine and exempt) | — |
 | 7 | `async-boundary` | a boundary decorator on `async def` | — |
+| — | `unused-ignore` | an ignore comment that suppresses nothing, or names no rule | — |
 
 Rules 1 and 5–7 need no configuration, but they still need *files*: with no
 roots configured the checker walks nothing, so it reports "nothing was
@@ -352,6 +353,26 @@ exempt_roots = ["myapp/migrations"]     # suppression — applies to every rule
 extra_write_methods = []                # rule 2: custom query-builder write methods
 unresolved_allowlist = []               # receivers confirmed not to be DB sessions
 ```
+
+Any single line can opt out of a single rule:
+
+```python
+session.commit()  # txbound: ignore[manual-session-control] — worker owns this session
+```
+
+The rule name is required — a bare `# txbound: ignore` is reported, not
+honoured, because it would also silence rules added in later releases. A
+trailing comment covers its own line and nothing else; a comment written on a
+line of its own also covers the line below it, which is what makes a
+multi-line statement suppressible.
+
+An ignore that suppresses nothing is itself reported as `unused-ignore` — a
+misspelled or unknown rule name, a name that can never be suppressed, or a
+comment left behind after the code it once excused was fixed. When the named
+rule never ran over that file — it is unconfigured, or the file sits outside
+the roots it runs over — the report says so and tells you to keep the
+comment: the line is unchecked because the rule is off, not because the
+comment is dead.
 
 `--list` prints one violation per line and exits 1 when violations exist,
 so both the human format and the machine format fail a build. Pre-commit:
