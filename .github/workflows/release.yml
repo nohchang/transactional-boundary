@@ -1,0 +1,85 @@
+name: Release
+
+# Publishes to PyPI when a GitHub Release is published. Driven by the release
+# rather than by the tag push so that creating a tag is still a cheap, private
+# act -- publishing is irreversible on PyPI (a version can never be re-uploaded),
+# so it should take a deliberate second step.
+on:
+  release:
+    types: [published]
+
+jobs:
+  # A tag can be pushed from a commit that never went through CI, and the
+  # release job below cannot be undone. So the suite runs once more here,
+  # against the exact commit being published, before anything is uploaded.
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install -e ".[dev]"
+
+      - name: Test
+        env:
+          TXBOUND_POSTGRES_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/postgres
+        run: |
+          # Same guard as ci.yml: a skipped postgres suite must not read as a
+          # pass, least of all on the run that publishes.
+          set -o pipefail
+          pytest -q --no-header -rN | tee /tmp/out.txt
+          ! grep -q 'skipped' /tmp/out.txt
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    # Named environment so PyPI's trusted publisher can be scoped to it, and so
+    # the upload can be put behind a required reviewer in repo settings.
+    environment:
+      name: pypi
+      url: https://pypi.org/project/transactional-boundary/
+    permissions:
+      # Required for trusted publishing: the job mints a short-lived OIDC token
+      # that PyPI verifies. No API token is stored anywhere.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build
+        run: |
+          pip install build twine
+          python -m build
+          twine check dist/*
+
+      - name: Verify the built artifacts match the tag
+        run: |
+          # A release built from a commit whose version was never bumped would
+          # otherwise fail at upload time with a confusing "file already
+          # exists". Catch the mismatch here, where the message is clear.
+          set -o pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          built=$(ls dist/*.tar.gz | sed -E 's/.*-([0-9][^-]*)\.tar\.gz/\1/')
+          echo "tag=$tag built=$built"
+          test "$tag" = "$built"
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
