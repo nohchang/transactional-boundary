@@ -1,0 +1,75 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "transactional-boundary"
+version = "0.1.0"
+description = "Spring-style declarative transaction boundaries for SQLAlchemy — enforced at runtime, not by convention"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [{ name = "nohchang" }]
+# PyPI search indexes the name, description and keywords only — the README body
+# does not affect ranking. The audience is people looking for Spring's
+# @Transactional in Python, so these are the words they type.
+keywords = [
+    "sqlalchemy",
+    "transaction",
+    "transactional",
+    "spring",
+    "propagation",
+    "declarative",
+    "requires-new",
+    "savepoint",
+    "orm",
+    "database",
+    "static-analysis",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Typing :: Typed",
+]
+dependencies = ["sqlalchemy>=2.0"]
+
+[project.optional-dependencies]
+# mypy is a test dependency, not a lint extra: tests/test_typing.py runs it
+# over a consumer snippet to prove the decorators do not erase the signatures
+# they wrap. Without it that test skips, and the guarantee goes unchecked.
+dev = ["pytest>=8.0", "ruff>=0.6", "psycopg2-binary>=2.9", "mypy>=1.11"]
+
+[project.urls]
+Homepage = "https://github.com/nohchang/transactional-boundary"
+Source = "https://github.com/nohchang/transactional-boundary"
+Changelog = "https://github.com/nohchang/transactional-boundary/blob/main/CHANGELOG.md"
+Issues = "https://github.com/nohchang/transactional-boundary/issues"
+
+[project.scripts]
+txbound-check = "txbound.check.__main__:cli"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/txbound"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+# No [tool.txbound.check] section on purpose. txbound is a library, not an
+# application: it holds no service code to scan, and rule 1 would flag the
+# session.commit()/rollback()/close() calls in _core.py that *are* the boundary
+# implementation. An empty section would not help either — a run that walks
+# zero files now reports "nothing was checked" and exits 1 rather than printing
+# a pass, so the honest state for this repo is "not configured". CI dogfoods
+# the checker against a generated app instead; see .github/workflows/ci.yml.
