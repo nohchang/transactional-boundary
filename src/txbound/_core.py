@@ -111,7 +111,7 @@ def transactional(fn: F | None = None, *, read_only: bool = False) -> Any:
     """
 
     def decorate(func: F) -> F:
-        _reject_generator_function(func)
+        _reject_deferred_body_function(func)
 
         def prepare(args: tuple) -> tuple[Session, bool]:
             """Resolve the session and decide "am I the owner?"."""
@@ -403,29 +403,56 @@ def _reject_async_session(obj: object, func: Callable[..., Any]) -> None:
     )
 
 
-def _reject_generator_function(
+def _reject_deferred_body_function(
     func: Callable[..., Any], *, decorator: str = "@transactional"
 ) -> None:
-    """Reject a generator (or async generator) function at decoration time.
+    """Reject a function whose body does not run when it is called.
 
-    Calling a generator function does not run its body — it only returns a
-    generator object; the body only runs as the caller pulls values from it,
-    step by step, on its own schedule. A boundary wrapped around *that call*
-    commits (or rolls back) an empty session and returns immediately — the
-    body, which is where the actual reads/writes live, then runs entirely
-    after the boundary has already closed. Nothing raises anywhere; the
-    write is just gone.
+    Three kinds share one failure. Calling a generator function, an async
+    generator function, or an ``async def`` does not execute the body — it
+    hands back a generator or a coroutine, and the body runs later, on the
+    caller's schedule. A boundary wrapped around *that call* therefore commits
+    (or rolls back) an empty session and closes immediately, and the body —
+    where the reads and writes actually are — runs entirely after the boundary
+    is gone. Nothing raises anywhere. The call returns what looks like a
+    successful result and the write is simply lost.
 
-    Caught here, at decoration time, instead of leaving it to surface as a
-    silent no-op the first time the function is called.
+    Named for the shared property rather than for generators, because
+    ``async def`` was the case the old name did not cover and the omission was
+    invisible: a plain coroutine function reports ``False`` from *both*
+    ``isgeneratorfunction`` and ``isasyncgenfunction``, so it fell straight
+    through the check into exactly the silent loss described above.
+
+    Caught at decoration time, so this fails at import rather than the first
+    time the function is called.
     """
-    if not (inspect.isgeneratorfunction(func) or inspect.isasyncgenfunction(func)):
+    if inspect.isasyncgenfunction(func):
+        kind, article = "async generator function", "an"
+    elif inspect.isgeneratorfunction(func):
+        kind, article = "generator function", "a"
+    elif inspect.iscoroutinefunction(func):
+        raise TypeError(
+            format_message(
+                f"{decorator} cannot be applied to {func.__qualname__} — it "
+                "is an async function.",
+                "Calling an async function does not run its body; it returns "
+                "a coroutine. The boundary commits an empty session and "
+                "closes before the body — the part that does the work — ever "
+                "runs, so the write is lost with no error anywhere.",
+                "AsyncSession is not supported in this release. Move the "
+                "database work into a synchronous function, put "
+                f"{decorator} on that function, and call it from your async "
+                "code with asyncio.to_thread(...).",
+                "Async boundaries are planned for the next release.",
+                where=func.__qualname__,
+            )
+        )
+    else:
         return
-    kind = "an async generator" if inspect.isasyncgenfunction(func) else "a generator"
     raise TypeError(
         format_message(
             f"{decorator} cannot be applied to {func.__qualname__} — it is "
-            f"{kind} function.",
+            f"{article} {kind}.",
             "Calling a generator function does not run its body; it only "
             "returns a generator object. A boundary around that call "
             "commits an empty session and returns before the body — the "
@@ -573,7 +600,7 @@ def independent_transaction(
             )
 
     def decorate(func: F) -> F:
-        _reject_generator_function(func, decorator="@independent_transaction")
+        _reject_deferred_body_function(func, decorator="@independent_transaction")
         is_method = _require_session_first_and_keyword_only(func)
 
         def checked_head(args: tuple) -> tuple:

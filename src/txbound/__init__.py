@@ -15,7 +15,7 @@ from ._config import ConfigurationError, configure
 from ._core import independent_transaction, transactional
 from ._guard import BoundaryError, install_boundary_guard, mark_read_only_entrypoint
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "BoundaryError",

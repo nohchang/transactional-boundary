@@ -155,6 +155,10 @@ def test_the_matrices_did_not_shrink():
     assert len(WRITE_SHAPES) * len(STATES) == 64
     assert sum(1 for s in WRITE_SHAPES if s[2]) == 12, "write shapes"
     assert sum(1 for s in WRITE_SHAPES if not s[2]) == 4, "read shapes"
+    # One body kind runs when called; the other three defer and must be
+    # rejected. Asserted so a kind cannot quietly go missing again.
+    assert len(BODY_KINDS) == 4
+    assert sum(1 for b in BODY_KINDS if b[2]) == 3, "deferred body kinds"
 
 
 def _build(template: str, decorator: str) -> dict:
@@ -239,6 +243,66 @@ def test_transactional_finds_the_session_past_a_leading_cls(guarded):
 
     session = guarded()
     Service.run(session, "via-classmethod")  # must not raise
+
+
+# --------------------------------------------------------------------------- #
+# Matrix A2 -- every kind of function body, on every decorator and form       #
+# --------------------------------------------------------------------------- #
+# The axis Matrix A did not have. A boundary is only meaningful if the body
+# actually runs while it is open, and three kinds of function break that: a
+# generator, an async generator, and a plain ``async def`` all return an object
+# instead of executing. 0.1.0 rejected the first two and let the third through,
+# which is the shape of defect an axis-per-property matrix exists to prevent --
+# nobody had written the one combination that mattered.
+BODY_KINDS = [
+    ("plain", "def {name}({params}):\n    pass\n", False),
+    ("generator", "def {name}({params}):\n    yield 1\n", True),
+    ("async", "async def {name}({params}):\n    pass\n", True),
+    ("async_generator", "async def {name}({params}):\n    yield 1\n", True),
+]
+
+
+@pytest.mark.parametrize(
+    "decorator, body",
+    [
+        pytest.param(d, b, id=f"{d.split('(')[0].lstrip('@')}-{b[0]}")
+        for d, b in itertools.product(
+            ["@transactional", "@transactional(read_only=True)"], BODY_KINDS
+        )
+    ],
+)
+def test_transactional_rejects_every_deferred_body(decorator, body):
+    """Only a body that runs when called may carry a boundary."""
+    _, template, must_reject = body
+    source = decorator + "\n" + template.format(name="target", params="session")
+    if must_reject:
+        with pytest.raises(TypeError):
+            _build(source, decorator="")
+    else:
+        _build(source, decorator="")
+
+
+@pytest.mark.parametrize(
+    "decorator, body",
+    [
+        pytest.param(d, b, id=f"indep-{b[0]}")
+        for d, b in itertools.product(
+            ["@independent_transaction", "@independent_transaction(read_only=True)"],
+            BODY_KINDS,
+        )
+    ],
+)
+def test_independent_rejects_every_deferred_body(decorator, body):
+    """Same axis on the separate-session decorator, where a deferred body is
+    worse still: the session is opened, committed empty and closed before the
+    body ever touches it."""
+    _, template, must_reject = body
+    source = decorator + "\n" + template.format(name="target", params="session, *, tag")
+    if must_reject:
+        with pytest.raises(TypeError):
+            _build(source, decorator="")
+    else:
+        _build(source, decorator="")
 
 
 # --------------------------------------------------------------------------- #

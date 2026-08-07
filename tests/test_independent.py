@@ -371,3 +371,15 @@ def test_async_generator_function_is_rejected_at_decoration_time():
         @independent_transaction
         async def agen(session):
             yield session
+
+
+def test_async_function_is_rejected_at_decoration_time():
+    """Same 0.1.0 gap as on @transactional, and worse here: the separate
+    session was opened, committed empty and *closed* before the body ran, so
+    the awaited body wrote through a closed session and still reported
+    success."""
+    with pytest.raises(TypeError, match="it is an async function"):
+
+        @independent_transaction
+        async def work(session, *, tag):
+            session.add(object())

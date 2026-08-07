@@ -18,8 +18,21 @@ def test_all_names_are_importable():
         assert getattr(txbound, name) is not None
 
 
-def test_version_is_exposed():
-    assert txbound.__version__ == "0.1.0"
+def test_version_is_exposed_and_matches_the_package_metadata():
+    """``__version__`` and the version hatchling built the distribution with
+    must agree.
+
+    Asserted against the installed metadata rather than a literal. A literal
+    has to be edited every release, and it only ever restates what the file
+    already says -- it cannot catch the mistake that actually happens, which
+    is bumping ``pyproject.toml`` and forgetting ``__init__.py`` (or the
+    reverse). Then ``pip show`` and ``txbound.__version__`` disagree and the
+    release workflow's tag check passes anyway, because it reads the built
+    artifact, not this constant.
+    """
+    from importlib.metadata import version
+
+    assert txbound.__version__ == version("transactional-boundary")
 
 
 def test_no_private_names_in_public_api():

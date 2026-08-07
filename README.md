@@ -173,9 +173,12 @@ Every runtime error links here. These are the rules the guard enforces:
    one silently defeats REQUIRES_NEW, so both raise `ConfigurationError`
    rather than committing the caller's work by accident.
 7. **Sync only, loudly.** An `AsyncSession` is rejected with a clear error
-   instead of committing nothing behind an unawaited coroutine, and
-   decorating a generator function fails at import time (the boundary would
-   close before the body ever ran). See [Async support](#async-support).
+   instead of committing nothing behind an unawaited coroutine. So is any
+   function whose body does not run when it is called — `async def`, a
+   generator, an async generator — because the boundary would commit an empty
+   session and close before the body ever ran, losing the write with nothing
+   raised. All three fail at import time. See
+   [Async support](#async-support).
 
 ## Composing services
 

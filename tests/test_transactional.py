@@ -413,3 +413,36 @@ def test_async_generator_function_is_rejected_at_decoration_time():
         @transactional
         async def agen(session):
             yield session
+
+
+def test_async_function_is_rejected_at_decoration_time():
+    """A plain ``async def`` fails the same way a generator does, and shipped
+    unguarded in 0.1.0.
+
+    ``isgeneratorfunction`` and ``isasyncgenfunction`` both report False for a
+    coroutine function, so it fell through the check. Calling it returned a
+    coroutine, the boundary committed an empty session and closed, and the
+    body -- with its writes -- ran later, outside any boundary. The caller got
+    a normal-looking return value and the write was gone, with nothing raised
+    anywhere.
+    """
+    with pytest.raises(TypeError, match="it is an async function"):
+
+        @transactional
+        async def work(session):
+            session.add(object())
+
+
+def test_the_async_rejection_says_what_to_do_instead(session_factory):
+    """The message has to name the action, not just the diagnosis -- that is
+    the whole point of rejecting at decoration time."""
+    with pytest.raises(TypeError) as exc:
+
+        @transactional
+        async def work(session):
+            pass
+
+    message = str(exc.value)
+    assert "asyncio.to_thread" in message, message
+    assert "synchronous function" in message, message
+    assert "next release" in message, message

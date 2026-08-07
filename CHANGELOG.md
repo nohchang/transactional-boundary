@@ -6,6 +6,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-08-07
+
+### Fixed
+
+- A boundary decorator on a plain `async def` silently discarded the write.
+  Calling the function returned a coroutine, so the boundary committed an
+  empty session and closed before the body ran; the body then executed
+  outside any boundary, the caller received a normal-looking return value,
+  and nothing raised anywhere. `@independent_transaction` was worse still —
+  its separate session was closed before the body used it.
+
+  Generator and async-generator functions were already rejected for exactly
+  this reason, but a plain coroutine function reports `False` from both
+  `inspect.isgeneratorfunction` and `inspect.isasyncgenfunction` and so fell
+  through the check. All three are now rejected at decoration time, and the
+  error says what to do instead: move the database work into a synchronous
+  function and call it with `asyncio.to_thread(...)`.
+
+  The static checker's rule 7 already flagged this shape, so a project
+  running `txbound-check` was covered; the gap was at runtime.
+
 ## [0.1.0] — 2026-08-07
 
 First public release.
@@ -59,5 +80,6 @@ First public release.
 - Decorating a generator function raises at import time — the boundary would
   close before the body ever ran.
 
-[Unreleased]: https://github.com/nohchang/transactional-boundary/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/nohchang/transactional-boundary/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/nohchang/transactional-boundary/releases/tag/v0.1.1
 [0.1.0]: https://github.com/nohchang/transactional-boundary/releases/tag/v0.1.0
