@@ -1,5 +1,10 @@
 # transactional-boundary
 
+[![PyPI](https://img.shields.io/pypi/v/transactional-boundary.svg)](https://pypi.org/project/transactional-boundary/)
+[![Python](https://img.shields.io/pypi/pyversions/transactional-boundary.svg)](https://pypi.org/project/transactional-boundary/)
+[![CI](https://github.com/nohchang/transactional-boundary/actions/workflows/ci.yml/badge.svg)](https://github.com/nohchang/transactional-boundary/actions/workflows/ci.yml)
+[![License](https://img.shields.io/pypi/l/transactional-boundary.svg)](https://github.com/nohchang/transactional-boundary/blob/main/LICENSE)
+
 [English](https://github.com/nohchang/transactional-boundary/blob/main/README.md)
 
 SQLAlchemy 를 위한 Spring 스타일 선언적 트랜잭션 경계 — 관례가 아니라
