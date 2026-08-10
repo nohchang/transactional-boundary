@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     services:
       postgres:
@@ -134,3 +134,174 @@ jobs:
             exit 1
           fi
           grep -q unawaited-session-call /tmp/probe-async.txt
+
+  compat:
+    # Engines, drivers and versions the main matrix does not cover. Split from
+    # `test` so a pull request keeps its fast feedback: this job pays for two
+    # extra database servers and several dependency resolutions.
+    runs-on: ubuntu-latest
+
+    services:
+      # PostgreSQL is here as well as in `test` because later steps in this
+      # job run the *whole* suite -- the SQLAlchemy floor check does, and a
+      # floor verified with the PostgreSQL contracts skipped would be a
+      # weaker claim than the one the README makes.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      mysql:
+        image: mysql:8
+        env:
+          MYSQL_ROOT_PASSWORD: pw
+          MYSQL_DATABASE: txbound
+        ports: ["33061:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h127.0.0.1 -uroot -ppw --silent"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: pw
+          MARIADB_DATABASE: txbound
+        ports: ["33062:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install -e ".[dev]"
+
+      - name: Verify the MySQL tests actually ran
+        timeout-minutes: 10
+        env:
+          TXBOUND_MYSQL_URL: mysql+pymysql://root:pw@127.0.0.1:33061/txbound
+        run: |
+          # A URL typo skips this whole file and the build stays green, which
+          # is the failure this suite is least able to notice. Same guard the
+          # PostgreSQL steps use.
+          set -o pipefail
+          pytest tests/test_mysql.py tests/test_mysql_async.py -q --no-header -rN | tee /tmp/mysql.txt
+          grep -qE '[1-9][0-9]* passed' /tmp/mysql.txt
+          ! grep -q 'skipped' /tmp/mysql.txt
+
+      - name: Verify the MariaDB tests actually ran
+        timeout-minutes: 10
+        env:
+          TXBOUND_MYSQL_URL: mysql+pymysql://root:pw@127.0.0.1:33062/txbound
+        run: |
+          # The same files against the other server. One file, two servers --
+          # a second copy would only let the two drift apart.
+          set -o pipefail
+          pytest tests/test_mysql.py tests/test_mysql_async.py -q --no-header -rN | tee /tmp/mariadb.txt
+          grep -qE '[1-9][0-9]* passed' /tmp/mariadb.txt
+          ! grep -q 'skipped' /tmp/mariadb.txt
+
+      - name: Verify the psycopg3 tests actually ran
+        timeout-minutes: 10
+        env:
+          TXBOUND_POSTGRES_URL: postgresql+psycopg://postgres:postgres@localhost:5432/postgres
+        run: |
+          # The synchronous file only: test_postgres_async.py derives its URL by
+          # replacing "postgresql+psycopg2://", which this URL does not contain,
+          # so it would run against psycopg3 rather than asyncpg and prove
+          # nothing about either.
+          set -o pipefail
+          pytest tests/test_postgres.py -q --no-header -rN | tee /tmp/psycopg3.txt
+          grep -qE '[1-9][0-9]* passed' /tmp/psycopg3.txt
+          ! grep -q 'skipped' /tmp/psycopg3.txt
+
+      - name: SQLAlchemy pre-release (informational)
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          TXBOUND_POSTGRES_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/postgres
+          # Both MySQL and MariaDB services are already running in this job,
+          # so leaving this unset would buy nothing and would drop the 17
+          # tests in tests/test_mysql.py and tests/test_mysql_async.py from
+          # this early-warning run for free -- MySQL is the dialect most
+          # likely to shift in a 2.1. Keep this set: this step covers MySQL
+          # as well as PostgreSQL, do not narrow it back down to Postgres.
+          TXBOUND_MYSQL_URL: mysql+pymysql://root:pw@127.0.0.1:33061/txbound
+        run: |
+          # The only way to learn about 2.1 before it lands. Never blocks a pull
+          # request: a break here is news about somebody else's unreleased code,
+          # not a defect in this one.
+          pip install --pre -U sqlalchemy
+          python -c "import sqlalchemy; print(sqlalchemy.__version__)"
+          pytest -q --no-header -rN
+          #
+          # This step deliberately leaves an unreleased SQLAlchemy installed.
+          # A restore line here cannot be made to work reliably: pyproject
+          # declares sqlalchemy>=2.0, so `pip install -e ".[dev]"` sees an
+          # already-installed 2.1.0b3 as satisfying that and does nothing --
+          # pip will not downgrade a pre-release back to a release on that
+          # constraint alone. And on the failure path -- the case this would
+          # exist for -- bash -e means a failed `pytest` above skips any line
+          # written after it anyway; the step-level "continue on error" flag
+          # above only protects the job, not the script.
+          #
+          # Nothing downstream is affected only because of the job's own
+          # structure: the next step switches interpreters via
+          # actions/setup-python, which starts a fresh site-packages, and the
+          # floor step after that pins its own SQLAlchemy version explicitly.
+          # Any step inserted between this one and the interpreter switch
+          # would inherit an unreleased SQLAlchemy -- so new steps belong
+          # above this one, not below it.
+
+      # The floor step below switches to Python 3.11 and must stay last in
+      # this job: nothing may run after an interpreter switch that could be
+      # affected by it.
+      - name: Switch to Python 3.11 for the declared SQLAlchemy floor
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: The declared SQLAlchemy floor must actually pass
+        timeout-minutes: 15
+        env:
+          TXBOUND_POSTGRES_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/postgres
+          TXBOUND_MYSQL_URL: mysql+pymysql://root:pw@127.0.0.1:33061/txbound
+        run: |
+          # pyproject declares sqlalchemy>=2.0; this installs exactly 2.0.0
+          # and runs the whole suite against it, so the declaration cannot
+          # drift from the evidence. Without this the floor is a claim again.
+          #
+          # Deliberately Python 3.11, not the 3.12 the rest of this job runs
+          # on: SQLAlchemy 2.0.0 through 2.0.15 emit a DeprecationWarning at
+          # import on Python 3.12+ (datetime.datetime.utcfromtimestamp inside
+          # sqlalchemy.sql.sqltypes.Interval), which is fatal only because
+          # this repo's own pytest config turns warnings into errors -- a
+          # setting that ships to nobody. Testing the floor on 3.12 would
+          # measure that test setting, not what txbound requires. Python 3.11
+          # predates the deprecation, so it verifies the real floor.
+          #
+          # Only MySQL, not MariaDB, is exercised here: both go through the
+          # same mysql+pymysql SQLAlchemy dialect, and MariaDB already got a
+          # full run at the venv's latest SQLAlchemy in the step above, so
+          # pinning it again at 2.0.0 would check the same dialect code path
+          # a second time rather than anything new.
+          set -o pipefail
+          pip install -e ".[dev]"
+          pip install "sqlalchemy==2.0.0"
+          python -c "import sqlalchemy; assert sqlalchemy.__version__ == '2.0.0', sqlalchemy.__version__"
+          pytest -q --no-header -rN | tee /tmp/floor.txt
+          grep -qE '[1-9][0-9]* passed' /tmp/floor.txt
+          ! grep -q 'skipped' /tmp/floor.txt

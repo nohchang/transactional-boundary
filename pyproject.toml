@@ -32,9 +32,31 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Database",
     "Typing :: Typed",
 ]
+# Measured, not guessed: SQLAlchemy 2.0.0, the very first 2.0 release,
+# passes this package's entire suite -- sync, async, PostgreSQL, MySQL,
+# MariaDB. The compat job's last step pins exactly 2.0.0 on Python 3.11 and
+# runs everything against it, so this declaration cannot drift from the
+# evidence.
+#
+# One fact worth recording here because it costs nobody an install: on
+# Python 3.12 and newer, SQLAlchemy versions below 2.0.16 emit a
+# DeprecationWarning at import time (sqlalchemy.sql.sqltypes.Interval calls
+# the now-deprecated datetime.datetime.utcfromtimestamp). That warning is
+# harmless on its own -- it only becomes a crash under warnings-as-errors,
+# which is this repo's own pytest setting (filterwarnings = ["error"]), not
+# something the installed package imposes on its users. A project that runs
+# strict warnings-as-errors on Python 3.12+ wants sqlalchemy>=2.0.16 for
+# that reason; everyone else does not, so the floor stays where it is
+# actually measured.
+#
+# No compatibility shims for older 2.0.x: that series has no breaking
+# changes within it, so a user's fix is one `pip install -U sqlalchemy`,
+# and a shim would be permanent maintenance surface for something nobody
+# needs.
 dependencies = ["sqlalchemy>=2.0"]
 
 [project.optional-dependencies]
@@ -56,6 +78,10 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.6",
     "psycopg2-binary>=2.9",
+    # psycopg2 is in maintenance mode and psycopg3 is what a new project gets.
+    # The contract suite reads TXBOUND_POSTGRES_URL, so covering this driver
+    # costs one more URL rather than one more file.
+    "psycopg[binary]>=3.1",
     "mypy>=1.11",
     # Strict mode with explicit markers: pytest-asyncio's auto mode has changed
     # behaviour across releases, and a mode change that silently stops running
