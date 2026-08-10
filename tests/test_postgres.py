@@ -253,3 +253,37 @@ def test_lock_timeout_applies_to_advisory_lock(pg_factory):
         holder.commit()
         holder.close()
         holder_engine.dispose()
+
+
+def test_a_delegating_outer_rolls_the_inner_back(pg_factory):
+    """The shape that silently committed on an unconfigured SQLite engine: an
+    outer boundary that writes nothing of its own before calling the inner.
+
+    PostgreSQL opens the transaction before the first statement, so the
+    savepoint always lands inside one and the guarantee holds without any
+    engine-level help. This is the assertion that says the SQLite refusal is
+    SQLite's alone — see tests/test_sqlite_savepoint.py.
+    """
+
+    class S:
+        def __init__(self, session):
+            self.session = session
+
+        @transactional
+        def inner(self):
+            self.session.add(Order(label="inner"))
+            self.session.flush()
+
+        @transactional
+        def delegate_then_raise(self):
+            self.inner()  # the outer itself has written nothing yet
+            raise ValueError("boom")
+
+    session = pg_factory()
+    install_boundary_guard(session)
+    with pytest.raises(ValueError, match="boom"):
+        S(session).delegate_then_raise()
+    session.close()
+
+    with pg_factory() as check:
+        assert check.query(Order).count() == 0

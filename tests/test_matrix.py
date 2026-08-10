@@ -381,18 +381,23 @@ def test_nesting_holds_its_invariants(outer, inner, writes, guarded):
 # --------------------------------------------------------------------------- #
 # (name, callable, is_write). ``is_write`` is what decides the expected
 # outcome, so a new shape only has to be classified, not hand-asserted.
+#
+# core_delete/text_delete target the seed row's own id (1) rather than a
+# nonexistent 999: a delete aimed at nothing would still pass "did not raise"
+# under write_boundary without proving anything actually landed, which is
+# exactly the gap _WRITE_VERIFY below exists to close.
 WRITE_SHAPES = [
     ("orm_add_flush", lambda s: (s.add(Order(label="x")), s.flush()), True),
     ("orm_delete_flush",
      lambda s: (s.delete(s.query(Order).first()), s.flush()), True),
     ("core_insert", lambda s: s.execute(insert(Order).values(label="x")), True),
     ("core_update", lambda s: s.execute(update(Order).values(label="y")), True),
-    ("core_delete", lambda s: s.execute(delete(Order).where(Order.id == 999)), True),
+    ("core_delete", lambda s: s.execute(delete(Order).where(Order.id == 1)), True),
     ("text_insert",
      lambda s: s.execute(text("INSERT INTO orders (label) VALUES ('x')")), True),
     ("text_update", lambda s: s.execute(text("UPDATE orders SET label='y'")), True),
     ("text_delete",
-     lambda s: s.execute(text("DELETE FROM orders WHERE id=999")), True),
+     lambda s: s.execute(text("DELETE FROM orders WHERE id=1")), True),
     ("text_cte_write",
      lambda s: s.execute(
          text("WITH t AS (SELECT 1) INSERT INTO orders (label) VALUES ('x')")
@@ -411,6 +416,36 @@ WRITE_SHAPES = [
 STATES = ["no_boundary", "write_boundary", "read_only_boundary", "read_only_entrypoint"]
 
 
+def _order_labels(session) -> set[str]:
+    return {o.label for o in session.query(Order).all()}
+
+
+# What each write shape must actually have done to the table once its
+# boundary has committed -- checked from a fresh session, after the boundary
+# has closed, so "no exception" is never mistaken for "the write landed".
+# The seed row (label="seed", id=1) is what core_update/text_update relabel
+# and what orm_delete_flush/core_delete/text_delete remove; the insert shapes
+# add a second row alongside it; text_ddl touches no Order row at all, so it
+# is verified by checking the table it actually created.
+_WRITE_VERIFY = {
+    "orm_add_flush": lambda s: _order_labels(s) == {"seed", "x"},
+    "orm_delete_flush": lambda s: _order_labels(s) == set(),
+    "core_insert": lambda s: _order_labels(s) == {"seed", "x"},
+    "core_update": lambda s: _order_labels(s) == {"y"},
+    "core_delete": lambda s: _order_labels(s) == set(),
+    "text_insert": lambda s: _order_labels(s) == {"seed", "x"},
+    "text_update": lambda s: _order_labels(s) == {"y"},
+    "text_delete": lambda s: _order_labels(s) == set(),
+    "text_cte_write": lambda s: _order_labels(s) == {"seed", "x"},
+    "text_ddl": lambda s: s.execute(
+        text("SELECT name FROM sqlite_master WHERE type='table' AND name='tmp_t'")
+    ).first()
+    is not None,
+    "bulk_insert_mappings": lambda s: _order_labels(s) == {"seed", "x"},
+    "bulk_save_objects": lambda s: _order_labels(s) == {"seed", "x"},
+}
+
+
 @pytest.mark.parametrize(
     "shape, state",
     [
@@ -419,11 +454,13 @@ STATES = ["no_boundary", "write_boundary", "read_only_boundary", "read_only_entr
     ],
 )
 def test_guard_covers_every_write_shape(shape, state, guarded, session_factory):
-    """A write must raise unless a write boundary is open; a read never does."""
+    """A write must raise unless a write boundary is open; a read never does.
+    When a write is admitted, it must actually be there afterwards -- not just
+    absent an exception."""
     name, action, is_write = shape
     session = guarded(read_only_entrypoint=state == "read_only_entrypoint")
     with session_factory() as seed:  # something for update/delete to touch
-        seed.add(Order(label="seed"))
+        seed.add(Order(id=1, label="seed"))
         seed.commit()
 
     def body(s):
@@ -439,5 +476,9 @@ def test_guard_covers_every_write_shape(shape, state, guarded, session_factory):
     if is_write and state != "write_boundary":
         with pytest.raises(BoundaryError):
             call(session)
-    else:
-        call(session)
+        return
+
+    call(session)
+    if is_write:
+        check = session_factory()
+        assert _WRITE_VERIFY[name](check), f"{name} did not land as expected"
