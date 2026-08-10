@@ -6,6 +6,60 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.0.1] — 2026-08-10
+
+No new features. This release is about what the package can be shown to do,
+and where it stops.
+
+### Added
+
+- **MySQL 8 and MariaDB 11 are measured.** The savepoint, REQUIRES_NEW and
+  read-only contracts run against both servers, synchronously and
+  asynchronously, on every build — one suite pointed at each in turn. 8
+  contracts pass synchronously — the same count as PostgreSQL's synchronous
+  suite — and 8 asynchronously, on each server. The README carries a table of
+  every verified combination, and every row in it is a CI step that fails the
+  build if its tests skip.
+- **A pinned limit, and it is worse than a first reading suggests.** On InnoDB
+  a deadlock inside a joined `@transactional` destroys the SAVEPOINT before
+  this package's own rollback runs, so the joined call's
+  `ROLLBACK TO SAVEPOINT` is what fails — error 1305, *SAVEPOINT … does not
+  exist* — and it supersedes the deadlock error the outer never sees. The
+  outer's `commit()` then raises nothing at all, because no transaction
+  remains to commit, and **the outer's own writes are gone too.** A caller who
+  swallows the inner failure, which this package documents as supported,
+  walks away believing their write committed. Not fixable in a library: the
+  savepoint is gone before this package is handed control. It is now asserted
+  by a test rather than only described, so it cannot change quietly.
+- **psycopg3** joins the compatibility job (8 contracts passing, identical to
+  psycopg2), and **Python 3.14** joins the blocking test matrix and the
+  classifiers. An informational SQLAlchemy pre-release run reports on every
+  build without blocking one.
+- `SECURITY.md`, `CONTRIBUTING.md` and issue templates.
+- A `## Stability` section stating what SemVer covers — and that the static
+  checker's findings deliberately are not covered, with a changelog callout
+  promised for every rule change instead. It also documents how to verify a
+  release's PEP 740 provenance attestation, and `release.yml` now pins
+  `attestations: true` rather than relying on the publishing action's default.
+
+### Changed
+
+- **The SQLAlchemy floor is unchanged at `>=2.0`, and now verified.** It had
+  never been checked. It turns out to have been honest: the package needs
+  nothing beyond 2.0.0. CI installs exactly 2.0.0 on Python 3.11 and runs
+  everything against it, so the declaration cannot drift from the evidence
+  again. Separately — and not a requirement of this package — SQLAlchemy
+  below 2.0.16 emits a `DeprecationWarning` at import on Python 3.12+, which is
+  fatal only under warnings-as-errors; a project running strict warnings wants
+  2.0.16 or newer.
+- **The comparison table is gone**, replaced by "What this does not do." The
+  old table bolded this package's column alone and described a neighbour's
+  behaviour as "silently lost" while claiming to rank nothing. It also went
+  stale by design: a factual claim about someone else's package expires the
+  moment they release. The two alternatives keep their names and links.
+- The shared test models declare a VARCHAR length, which MySQL requires and
+  the other engines are indifferent to. Test-only; no packaged code changed.
+
 ## [1.0.0] — 2026-08-10
 
 The public API settles here. 1.0.0 is a stability declaration, not a rewrite.
@@ -255,7 +309,8 @@ First public release.
 - Decorating a generator function raises at import time — the boundary would
   close before the body ever ran.
 
-[Unreleased]: https://github.com/nohchang/transactional-boundary/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/nohchang/transactional-boundary/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/nohchang/transactional-boundary/releases/tag/v1.0.1
 [1.0.0]: https://github.com/nohchang/transactional-boundary/releases/tag/v1.0.0
 [0.2.0]: https://github.com/nohchang/transactional-boundary/releases/tag/v0.2.0
 [0.1.1]: https://github.com/nohchang/transactional-boundary/releases/tag/v0.1.1
