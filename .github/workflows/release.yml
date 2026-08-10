@@ -35,6 +35,26 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+      # tests/test_mysql.py and tests/test_mysql_async.py need a real engine
+      # too, same as the PostgreSQL contracts above -- without this service
+      # they self-skip via TXBOUND_MYSQL_URL being unset, and the guard below
+      # would then correctly fail the release rather than let it through
+      # quietly. No MariaDB service here on purpose: it goes through the same
+      # mysql+pymysql dialect and the same driver as MySQL, and ci.yml's
+      # `compat` job already runs this same suite against both servers on
+      # every commit. This gate's job is to re-confirm the suite against the
+      # exact commit being published, not to re-run the engine matrix.
+      mysql:
+        image: mysql:8
+        env:
+          MYSQL_ROOT_PASSWORD: pw
+          MYSQL_DATABASE: txbound
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h127.0.0.1 -uroot -ppw --silent"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v7
 
@@ -48,9 +68,13 @@ jobs:
       - name: Test
         env:
           TXBOUND_POSTGRES_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/postgres
+          TXBOUND_MYSQL_URL: mysql+pymysql://root:pw@127.0.0.1:3306/txbound
         run: |
-          # Same guard as ci.yml: a skipped postgres suite must not read as a
-          # pass, least of all on the run that publishes.
+          # Same guard as ci.yml: a skipped postgres or mysql suite must not
+          # read as a pass, least of all on the run that publishes. This now
+          # covers MySQL as well as PostgreSQL -- do not remove the mysql
+          # service above thinking it's unused, and do not weaken this grep
+          # to let a skip back in.
           set -o pipefail
           pytest -q --no-header -rN | tee /tmp/out.txt
           ! grep -q 'skipped' /tmp/out.txt
@@ -119,3 +143,12 @@ jobs:
       - name: Publish to PyPI
         if: github.event_name == 'release'
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # README now promises a provenance attestation on every artifact.
+          # The action has defaulted this to true on the trusted-publishing
+          # path since v1.11, and empirically the v1.0.0 release already
+          # carries one -- but `release/v1` is a floating tag, and a promise
+          # made in a README should not depend on an upstream default that
+          # could change under it. Pinning it here makes the guarantee ours
+          # to keep rather than the action's to maybe keep.
+          attestations: true
