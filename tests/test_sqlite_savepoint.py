@@ -53,6 +53,22 @@ def plain_engine(request, tmp_path):
     engine.dispose()
 
 
+@pytest.fixture
+def uncontrolled_engine(tmp_path):
+    """A file-backed SQLite engine that has *not* taken BEGIN control.
+
+    Deliberately not parametrised. A test that reads the refusal's own text has
+    nothing to assert on an engine where the refusal cannot fire, and skipping
+    that half would leave the suite with a permanent skip -- which the release
+    workflow refuses outright, on the grounds that a publishing run must not
+    carry coverage that quietly did not happen.
+    """
+    engine = create_engine(f"sqlite:///{tmp_path}/uncontrolled.db")
+    Base.metadata.create_all(engine)
+    yield engine
+    engine.dispose()
+
+
 @pytest_asyncio.fixture(params=[False, True], ids=["driver-begin", "explicit-begin"])
 async def plain_async_engine(request, tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/plain_async.db")
@@ -239,12 +255,10 @@ async def test_a_delegating_async_outer_is_refused_the_same_way(plain_async_engi
     await probe.close()
 
 
-def test_the_refusal_carries_the_two_listeners_to_paste(plain_engine):
+def test_the_refusal_carries_the_two_listeners_to_paste(uncontrolled_engine):
     """A ConfigurationError the reader cannot act on is no better than the
     silent commit it replaced, so the remedy is in the message verbatim."""
-    engine, has_begin_control = plain_engine
-    if has_begin_control:
-        pytest.skip("the refusal cannot fire on a configured engine")
+    engine = uncontrolled_engine
     session = sessionmaker(bind=engine, autocommit=False, autoflush=False)()
     with pytest.raises(ConfigurationError) as exc:
         Composed(session).delegate_then_raise()
