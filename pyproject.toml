@@ -27,7 +27,7 @@ keywords = [
     "static-analysis",
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -38,10 +38,36 @@ classifiers = [
 dependencies = ["sqlalchemy>=2.0"]
 
 [project.optional-dependencies]
+# What txbound.asyncio needs beyond the base install: SQLAlchemy's own asyncio
+# extra, which is what pulls greenlet in. SQLAlchemy makes greenlet an
+# unconditional dependency only on a fixed list of platform_machine values —
+# aarch64, ppc64le, x86_64, amd64, AMD64, win32 — and "arm64", which is what
+# an Apple Silicon Mac reports, is not among them. So a plain
+# `pip install transactional-boundary` there installs no greenlet, and the
+# first awaited operation inside a boundary dies with an error about it rather
+# than anything to do with transactions. This extra is the one line that makes
+# `pip install "transactional-boundary[asyncio]"` enough. A database driver is
+# still the caller's choice (asyncpg, aiosqlite, ...), so none is named here.
+asyncio = ["sqlalchemy[asyncio]>=2.0"]
 # mypy is a test dependency, not a lint extra: tests/test_typing.py runs it
 # over a consumer snippet to prove the decorators do not erase the signatures
 # they wrap. Without it that test skips, and the guarantee goes unchecked.
-dev = ["pytest>=8.0", "ruff>=0.6", "psycopg2-binary>=2.9", "mypy>=1.11"]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "psycopg2-binary>=2.9",
+    "mypy>=1.11",
+    # Strict mode with explicit markers: pytest-asyncio's auto mode has changed
+    # behaviour across releases, and a mode change that silently stops running
+    # async tests is the failure this suite is least able to notice.
+    "pytest-asyncio>=0.24",
+    "aiosqlite>=0.20",
+    "asyncpg>=0.29",
+    # SQLAlchemy's async layer requires greenlet but does not always pull it in,
+    # depending on platform wheels. Pinned here so a missing greenlet fails at
+    # install time rather than inside the first awaited flush.
+    "greenlet>=3.0",
+]
 
 [project.urls]
 Homepage = "https://github.com/nohchang/transactional-boundary"
@@ -58,6 +84,13 @@ packages = ["src/txbound"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 filterwarnings = ["error"]
+asyncio_mode = "strict"
+# pytest-asyncio 0.24+ warns (DeprecationWarning, promoted to an error by
+# filterwarnings above) when this is left unset, because it changes the
+# fixture-loop default in a later release. Set explicitly so that warning
+# never fires; "function" matches what these fixtures need -- each test gets
+# its own event loop, same as it gets its own file-backed engine.
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 88

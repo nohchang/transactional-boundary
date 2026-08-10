@@ -1,5 +1,7 @@
 import pytest
+import pytest_asyncio
 from sqlalchemy import Column, Integer, String, create_engine, event
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 
@@ -77,3 +79,53 @@ def session_factory(engine):
     yield factory
     for session in handed_out:
         session.close()
+
+
+@pytest_asyncio.fixture
+async def async_engine(tmp_path):
+    """File-backed, for the reason the synchronous ``engine`` fixture is, plus
+    one more: ``sqlite+aiosqlite://`` (in memory) defaults to StaticPool, which
+    txbound rejects outright -- so an in-memory async engine cannot run the
+    @independent_transaction tests at all.
+
+    The BEGIN control below is wired to ``engine.sync_engine``: Core events
+    live on the synchronous engine underneath, and an AsyncEngine has none of
+    its own. Without it, pysqlite opens savepoints outside any transaction and
+    their RELEASE behaves as a commit -- see tests/test_async_rig.py, which
+    fails if this is removed.
+    """
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _disable_driver_begin(dbapi_connection, connection_record):
+        dbapi_connection.isolation_level = None
+
+    @event.listens_for(engine.sync_engine, "begin")
+    def _emit_begin(conn):
+        conn.exec_driver_sql("BEGIN")
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield engine
+    await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def async_session_factory(async_engine):
+    """A factory that closes every session it hands out -- the same reason the
+    synchronous one does, and with the same consequence if it does not: an
+    unclosed session holds its connection until the garbage collector reaches
+    it, and ``filterwarnings = ["error"]`` turns the resulting ResourceWarning
+    into a failure attributed to whichever test was running at the time.
+    """
+    maker = async_sessionmaker(bind=async_engine, autoflush=False)
+    handed_out = []
+
+    def factory():
+        session = maker()
+        handed_out.append(session)
+        return session
+
+    yield factory
+    for session in handed_out:
+        await session.close()
