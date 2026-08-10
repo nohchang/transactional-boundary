@@ -67,6 +67,12 @@ dev = [
     # depending on platform wheels. Pinned here so a missing greenlet fails at
     # install time rather than inside the first awaited flush.
     "greenlet>=3.0",
+    # MySQL and MariaDB share one driver each: the server differs, the wire
+    # protocol does not. Pure-Python drivers on purpose -- mysqlclient and
+    # asyncmy need a compiler, and their wheels lag a new Python by months,
+    # which is exactly when the compatibility job most needs to run.
+    "pymysql>=1.1",
+    "aiomysql>=0.2",
 ]
 
 [project.urls]
