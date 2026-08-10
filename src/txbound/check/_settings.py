@@ -1,6 +1,6 @@
 """Reads ``[tool.txbound.check]`` from pyproject.toml.
 
-Four of the seven rules work on any codebase. Three need to know where your
+Five of the eight rules work on any codebase. Three need to know where your
 code lives, and those stay off until you say. They are reported as skipped
 rather than passing — a check that silently covers nothing is worse than no
 check at all.
@@ -59,7 +59,7 @@ def load_settings(root: Path) -> Settings:
 
     section = data.get("tool", {}).get("txbound", {}).get("check", {})
     scan_roots = tuple(section.get("scan_roots", ()))
-    # The config-free rules (1, 5, 6, 7) cover entrypoints as well as boundary
+    # The config-free rules (1, 5, 6, 7, 8) cover entrypoints as well as boundary
     # code, so file discovery walks both keys; only rules 2 and 3 narrow back
     # down to ``scan_roots``.
     entrypoint_list = tuple(section.get("entrypoint_roots", ()))

@@ -244,6 +244,88 @@ def test_rule1_close_on_an_injected_self_session_is_still_flagged(run):
     assert "manual-session-control" in rules_hit(v), [str(x) for x in v]
 
 
+# --------------------------------------------------------------------------- #
+# Round 2, Finding 3 (acceptance finding 8) -- the acceptance run read       #
+# "annotated receiver: close() flagged" (mini/pkg/rule1.py) against          #
+# "factory-created receiver: close() not flagged" (mini/pkg/fact.py) as an   #
+# inconsistency between the two ways a receiver resolves its kind.          #
+#                                                                             #
+# Investigated by reproducing both fixtures side by side, with and without   #
+# session_factories configured (throwaway probes, not kept as tests --       #
+# see the round-2 report). The actual variable between the two acceptance    #
+# fixtures was never annotation-vs-factory-call; it was OWNERSHIP:           #
+# rule1.py's session is a bare parameter (never created in that function),   #
+# fact.py's is created by a factory call in the very function that closes   #
+# it. Holding ownership constant and varying only the annotation --          #
+# test_rule1_owner_close_is_fine_with_an_annotated_assignment (annotated,    #
+# created here) vs test_rule4_the_documented_pattern_is_not_flagged          #
+# (unannotated, created here) two sections up -- already shows both sides    #
+# agree: both are silently exempted. No code change follows from this       #
+# finding; the pinning test below puts that comparison in one place, with    #
+# the two fixtures the acceptance report actually named, so a future        #
+# change to _closes_a_session_it_created cannot quietly reintroduce the      #
+# asymmetry the acceptance run believed it saw.                             #
+#                                                                             #
+# The report's "related and cheap" note -- unresolved-receiver not firing    #
+# for close()/connect() -- was investigated too and left unchanged on       #
+# purpose: UNRESOLVED_STRICT_METHODS excludes close/connect/begin with its   #
+# own explicit, already-reasoned comment (files, HTTP clients, websockets    #
+# and SMTP connections all have .close()), and reconciling that with the    #
+# README's wording is a documentation change, out of this round's scope.    #
+# --------------------------------------------------------------------------- #
+
+
+def test_rule1_owner_close_agrees_between_an_annotated_and_a_bare_factory_receiver(
+    run,
+):
+    """mini/pkg/rule1.py's shape (a session handed in as a parameter) next
+    to mini/pkg/fact.py's shape (a session created by a configured factory
+    in the same function) -- exactly the two fixtures the acceptance report
+    named. The parameter is correctly flagged; the factory-created one is
+    correctly exempt. Both read the same evidence
+    (``_closes_a_session_it_created``); the difference is ownership, not a
+    receiver-resolution bug.
+    """
+    v = run(
+        {
+            "app/services/handed_in.py": (
+                "from sqlalchemy.ext.asyncio import AsyncSession\n"
+                "async def f(session: AsyncSession) -> None:\n"
+                "    await session.commit()\n"
+                "    await session.rollback()\n"
+                "    await session.close()\n"
+            ),
+            "app/services/factory_created.py": (
+                "from app.db import SessionLocal\n"
+                "async def f() -> None:\n"
+                "    db = SessionLocal()\n"
+                "    await db.commit()\n"
+                "    await db.rollback()\n"
+                "    await db.close()\n"
+            ),
+        },
+        # CONFIG already sets session_factories = ["SessionLocal"] -- a
+        # second key here would be a duplicate TOML key, which tomllib
+        # rejects; load_settings then falls back to empty Settings and
+        # every file in this project goes unscanned, silently.
+    )
+    handed_in = [x for x in v if x.path.endswith("handed_in.py")]
+    factory_created = [x for x in v if x.path.endswith("factory_created.py")]
+    # The parameter never created its session -- all three settle methods
+    # are rule 1's business.
+    assert {x.rule for x in handed_in} == {"manual-session-control"}
+    assert len([x for x in handed_in if "close()" in x.problem]) == 1
+    # The factory-created one owns its session -- commit/rollback are still
+    # flagged (plus unguarded-session, unrelated to this comparison, since
+    # this fixture never calls install_boundary_guard), but close() is the
+    # documented, deliberate exemption.
+    assert {x.rule for x in factory_created} == {
+        "manual-session-control",
+        "unguarded-session",
+    }
+    assert not [x for x in factory_created if "close()" in x.problem]
+
+
 def test_rule4_still_flags_an_unguarded_with_statement(run):
     v = run(
         {
@@ -352,7 +434,7 @@ def test_config_free_rules_cover_entrypoint_roots_too(run):
                 "from txbound import transactional\n"
                 "@transactional\n"
                 "async def handle(session: Session):\n"
-                "    pass\n"
+                "    await httpx.post('https://example.test')\n"
                 "class S:\n"
                 "    def __init__(self, session: Session) -> None:\n"
                 "        self.session = session\n"
@@ -366,7 +448,7 @@ def test_config_free_rules_cover_entrypoint_roots_too(run):
         },
         pyproject='[tool.txbound.check]\nentrypoint_roots = ["api"]\n',
     )
-    assert {"async-boundary", "swallow-in-boundary"} <= rules_hit(v)
+    assert {"external-await-in-boundary", "swallow-in-boundary"} <= rules_hit(v)
 
 
 # --------------------------------------------------------------------------- #

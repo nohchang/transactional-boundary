@@ -83,6 +83,117 @@ def test_rule2_bulk_update_mappings_needs_a_boundary(run):
     assert "missing-boundary" in rules_hit(v)
 
 
+# --------------------------------------------------------------------------- #
+# Acceptance finding 6 -- Core insert()/update() and textual DML were        #
+# missed by rule 2's session.execute() check. delete() alone survived        #
+# because it happened to have no chained call in the original fixture --     #
+# insert(Order).values(...) is a Call whose func is the .values Attribute,   #
+# not insert itself, so the checker was reading the wrong name off the       #
+# chain. Walking to the chain's root fixes insert/update AND delete once it  #
+# is chained too (a case the acceptance report did not even know to ask     #
+# for, since its own delete() fixture was never chained).                    #
+#                                                                             #
+# Negative space: a read (select, or a text() read) must stay silent; an     #
+# unrecognised text() keyword and a non-literal text() argument must also    #
+# stay silent -- both are documented gaps, not false negatives to close.     #
+# --------------------------------------------------------------------------- #
+
+
+def test_rule2_core_insert_via_execute_needs_a_boundary(run):
+    v = run({"app/services/svc.py": (
+        "from sqlalchemy import insert\n"
+        "from sqlalchemy.orm import Session\n"
+        "def work(session: Session):\n"
+        "    session.execute(insert(Order).values(label='x'))\n"
+    )})
+    assert "missing-boundary" in rules_hit(v)
+
+
+def test_rule2_core_update_via_execute_needs_a_boundary(run):
+    v = run({"app/services/svc.py": (
+        "from sqlalchemy import update\n"
+        "from sqlalchemy.orm import Session\n"
+        "def work(session: Session):\n"
+        "    session.execute(update(Order).values(label='x'))\n"
+    )})
+    assert "missing-boundary" in rules_hit(v)
+
+
+def test_rule2_chained_core_delete_via_execute_still_needs_a_boundary(run):
+    """delete(Order) alone was already caught before this fix -- a chained
+    delete(Order).where(...) is the shape that would have broken the same
+    way insert/update did, since it now also hides its root name behind a
+    chained .where() call.
+    """
+    v = run({"app/services/svc.py": (
+        "from sqlalchemy import delete\n"
+        "from sqlalchemy.orm import Session\n"
+        "def work(session: Session):\n"
+        "    session.execute(delete(Order).where(Order.id == 1))\n"
+    )})
+    assert "missing-boundary" in rules_hit(v)
+
+
+def test_rule2_text_insert_needs_a_boundary(run):
+    v = run({"app/services/svc.py": (
+        "from sqlalchemy import text\n"
+        "from sqlalchemy.orm import Session\n"
+        "def work(session: Session):\n"
+        "    session.execute(text(\"INSERT INTO orders (label) VALUES ('x')\"))\n"
+    )})
+    assert "missing-boundary" in rules_hit(v)
+
+
+def test_rule2_text_update_needs_a_boundary(run):
+    v = run({"app/services/svc.py": (
+        "from sqlalchemy import text\n"
+        "from sqlalchemy.orm import Session\n"
+        "def work(session: Session):\n"
+        "    session.execute(text(\"UPDATE orders SET label = 'x'\"))\n"
+    )})
+    assert "missing-boundary" in rules_hit(v)
+
+
+def test_rule2_text_select_is_not_flagged(run):
+    v = run({"app/services/svc.py": (
+        "from sqlalchemy import text\n"
+        "from sqlalchemy.orm import Session\n"
+        "def work(session: Session):\n"
+        "    session.execute(text('SELECT * FROM orders'))\n"
+    )})
+    assert "missing-boundary" not in rules_hit(v)
+
+
+def test_rule2_text_unrecognized_keyword_is_not_flagged(run):
+    """VACUUM/SHOW/a data-modifying CTE's leading WITH are not in the write
+    keyword list -- unlike the runtime guard, this rule fails toward
+    silence here rather than toward flagging every keyword it has not been
+    taught, so as not to break CI on an ordinary read.
+    """
+    v = run({"app/services/svc.py": (
+        "from sqlalchemy import text\n"
+        "from sqlalchemy.orm import Session\n"
+        "def work(session: Session):\n"
+        "    session.execute(text('VACUUM'))\n"
+    )})
+    assert "missing-boundary" not in rules_hit(v)
+
+
+def test_rule2_text_from_a_variable_is_not_flagged(run):
+    """A statement assembled at runtime (here, just bound to a name first)
+    is invisible to this rule -- the same non-literal gap insert()/
+    update()'s own table argument already has.
+    """
+    v = run({"app/services/svc.py": (
+        "from sqlalchemy import text\n"
+        "from sqlalchemy.orm import Session\n"
+        "def work(session: Session):\n"
+        "    stmt = \"INSERT INTO orders (label) VALUES ('x')\"\n"
+        "    session.execute(text(stmt))\n"
+    )})
+    assert "missing-boundary" not in rules_hit(v)
+
+
 def test_rule2_extra_write_methods_are_detected(run):
     v = run(
         {"app/services/svc.py": (
