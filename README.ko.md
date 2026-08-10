@@ -24,6 +24,9 @@ A write happened outside a transaction boundary (ORM write). Nothing will be sav
 선언된 경계와 대조되고 — 경계가 없으면 쓰기도 없다. 고쳐야 할 함수를
 지목하는 `BoundaryError` 가 즉시 난다.
 
+세션 두 종류 모두를 다룬다: `Session` 은 `txbound`, `AsyncSession` 은
+`txbound.asyncio` 로, 양쪽의 어휘는 동일하다 — [Async](#async) 참조.
+
 ## 문제
 
 `session.commit()` 호출이 코드베이스 곳곳에 흩어져 있으면, 모든 개발자가
@@ -57,6 +60,13 @@ txbound 는 세션에 이벤트 가드를 설치한다 (`install_boundary_guard`
 
 ```bash
 pip install transactional-boundary
+
+# for txbound.asyncio — adds SQLAlchemy's asyncio extra, which is what pulls
+# greenlet in. On a machine SQLAlchemy does not list greenlet unconditionally
+# for (an Apple Silicon Mac reports arm64, which is not on that list), the
+# plain install has no greenlet and the first awaited operation inside a
+# boundary raises about it. Pick your own async driver: asyncpg, aiosqlite, ...
+pip install "transactional-boundary[asyncio]"
 ```
 
 import 이름은 `txbound` 다 (PyPI 이름보다 의도적으로 짧게):
@@ -126,6 +136,13 @@ session.close()
 어느 쪽이든 위치 인자로 도착해야 한다: 키워드 인자는 찾지 않으므로
 `place(session=s)` 는 여기서 보이지 않는다.
 
+위 엔진은 SQLite 다. 엔진 쪽 설정이 하나 더 필요하긴 하지만, 바깥 경계가 *자기
+쓰기를 하기 전에* 안쪽 경계로 위임하는 경우에만 그렇다 — 위의 어느 코드도
+그렇지 않고, 아래 [서비스 조합](#서비스-조합) 도 마찬가지다. 그 설정이 실제로
+필요한 모양은
+[SQLite: BEGIN 제어를 드라이버에게서 가져오기](#sqlite-begin-제어를-드라이버에게서-가져오기)
+에 있다.
+
 ## 어휘
 
 데코레이터 2개 × `read_only` 플래그 1개. 두 축은 직교한다: 데코레이터가
@@ -136,6 +153,130 @@ session.close()
 |---|---|---|
 | `@transactional` | 바깥에 경계가 있으면 합류 — REQUIRED 전파 (Spring 용어로 "호출자의 트랜잭션을 재사용하고, 없으면 새로 연다") | 아무것도 커밋하지 않는다. 내부 쓰기는 예외 |
 | `@independent_transaction` | 항상 별도 세션·별도 트랜잭션 — REQUIRES_NEW 전파 ("아무것도 미루지 않고 내 트랜잭션을 따로 돌린다") | 요청 스코프 밖의 순수 조회 |
+
+## Async
+
+extra 를 설치하라 — `greenlet` 을 끌고 오는 것이 이것이고, 없으면 경계 안의 첫
+await 연산이 트랜잭션과 무관하게 `greenlet` 이야기를 하며 예외를 낸다:
+
+```bash
+pip install "transactional-boundary[asyncio]"
+```
+
+그러면 `AsyncSession` 은 짝을 이루는 별도의 데코레이터 두 개가 다룬다:
+
+```python
+from txbound.asyncio import independent_transaction, transactional
+```
+
+위의 어휘는 그대로다 — 데코레이터 2개 × `read_only` 플래그 1개, REQUIRED 와
+REQUIRES_NEW, savepoint 로 격리되는 안쪽 합류 경계, 읽기 전용 경계 안의 쓰기
+거부. 달라지는 것은 기계적인 부분뿐이다: 데코레이트되는 함수가 `async def`
+이고, 그 본문이 경계 안에서 await 된다.
+
+```python
+import asyncio
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import (
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+import txbound
+from txbound.asyncio import transactional
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Order(Base):
+    __tablename__ = "orders"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    label: Mapped[str]
+
+
+engine = create_async_engine("sqlite+aiosqlite://")
+AsyncSessionLocal = async_sessionmaker(bind=engine)
+
+# Once, at startup. Only @independent_transaction needs this — it opens its
+# own sessions. Register an async_sessionmaker, not an async_scoped_session.
+txbound.configure(async_session_factory=AsyncSessionLocal)
+
+
+class OrderService:
+    def __init__(self, session: AsyncSession):
+        self.session = session
+
+    @transactional
+    async def place(self, label: str) -> int:
+        order = Order(label=label)
+        self.session.add(order)
+        await self.session.flush()          # assigns order.id
+        return order.id
+
+    @transactional(read_only=True)
+    async def count(self) -> int:
+        return await self.session.scalar(select(func.count()).select_from(Order))
+
+
+async def main() -> None:
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    # The entrypoint creates the session, owns its lifetime, and installs the
+    # guard — on the AsyncSession itself.
+    session = AsyncSessionLocal()
+    txbound.install_boundary_guard(session)
+
+    service = OrderService(session)
+    await service.place("first")     # committed when place() returns
+    assert await service.count() == 1
+    await session.close()
+
+
+asyncio.run(main())
+```
+
+`install_boundary_guard` 에는 `AsyncSession` 을 그대로 넘긴다 — 그 세션이
+구동하는 평범한 `Session`, 즉 ORM 이벤트가 실제로 발생하는 쪽에 리스너를
+건다. 패키지 루트의 나머지도 양쪽 세계를 함께 지원한다 —
+`mark_read_only_entrypoint`, `configure`, `BoundaryError`. 중복되는 것은
+데코레이터 두 개뿐이다.
+
+위 엔진은 SQLite 이고, 조건도 동기 쪽과 같다: `BEGIN` 제어 설정은 바깥 경계가
+*자기 쓰기를 하기 전에* 안쪽 경계로 위임할 때만 필요하며, `AsyncEngine` 이라면
+`engine.sync_engine` 에 건다.
+[SQLite: BEGIN 제어를 드라이버에게서 가져오기](#sqlite-begin-제어를-드라이버에게서-가져오기)
+참조.
+
+`configure` 는 세계마다 슬롯이 하나씩이고, 둘 다 키워드 전용이며, 최소 하나는
+필요하다:
+
+```python
+txbound.configure(
+    session_factory=SessionLocal,             # txbound's decorators
+    async_session_factory=AsyncSessionLocal,  # txbound.asyncio's
+)
+```
+
+두 슬롯은 서로 독립적이다 — 한쪽을 채우는 호출이 다른 쪽을 건드리지 않으므로,
+async 로 이행 중인 코드베이스는 먼저 등록한 것을 잃지 않고 두 곳에서 각각
+등록할 수 있다.
+
+### 지원하지 않는 것
+
+동기 데코레이터는 `AsyncSession` 을 구동할 수 없고, async 데코레이터는
+`Session` 을 구동할 수 없다. **양방향 모두 조용히 물러나는 대신 예외를 낸다.**
+메시지가 어느 모듈로 옮겨야 하는지 알려준다. 그대로 두면 앞쪽은 await 되지
+않은 코루틴 뒤에서 아무것도 커밋하지 않고, 뒤쪽은 이 패키지 내부에서 `None`
+을 await 한다는 `TypeError` 로 죽는다 — 어느 쪽도 물려받을 만한 실패가
+아니다. 함수 모양도 같은 방식으로, import 시점에 검사한다: `async def` 에
+붙은 `@transactional` 은 거부되고 (`txbound.asyncio` 를 써라), 평범한 `def`
+에 붙은 `txbound.asyncio` 의 데코레이터도 거부된다 (`txbound` 를 써라).
 
 ## Boundaries
 
@@ -164,13 +305,70 @@ session.close()
    `scoped_session` 은 호출자 자신의 세션을 돌려주고, `SingletonThreadPool`
    이나 `StaticPool` 을 쓰는 엔진(`sqlite://` 이 그렇다)은 호출자 자신의
    *커넥션* 을 돌려준다. 둘 다 REQUIRES_NEW 를 조용히 무력화하므로, 호출자의
-   작업을 실수로 커밋하는 대신 `ConfigurationError` 로 거부된다.
-7. **동기 전용, 그러나 시끄럽게.** `AsyncSession` 은 await 되지 않은
-   코루틴 뒤에서 아무것도 커밋하지 않는 대신 명확한 에러로 거부된다.
-   **호출해도 본문이 돌지 않는 함수** — `async def`, 제너레이터,
-   async 제너레이터 — 도 마찬가지다. 경계가 빈 세션을 커밋하고 본문이
-   실행되기 전에 닫혀, 아무 예외 없이 쓰기가 사라지기 때문이다.
-   셋 다 import 시점에 실패한다. [Async 지원](#async-지원) 참조.
+   작업을 실수로 커밋하는 대신 `ConfigurationError` 로 거부된다 — 스코프
+   레지스트리는 `configure()` 에서, 그 위에서 아무것도 돌기 전에. 커넥션을
+   공유하는 풀은 첫 호출에서.
+7. **각 세계는 자기 세션 타입만 구동한다, 그러나 시끄럽게.** 동기 쌍은
+   `Session` 을, `txbound.asyncio` 의 쌍은 `AsyncSession` 을 구동한다.
+   반대쪽 세션을 건네받은 데코레이터는 조용히 물러나는 대신 예외를 내고,
+   메시지가 어느 모듈로 옮겨야 하는지 알려준다. **호출해도 본문이 돌지 않는
+   함수** — 양쪽 데코레이터에 붙은 제너레이터·async 제너레이터, 그리고 동기
+   데코레이터에 붙은 `async def` — 도 같은 방식으로 import 시점에 거부된다.
+   경계가 빈 세션을 커밋하고 본문이 실행되기 전에 닫혀, 아무 예외 없이 쓰기가
+   사라지기 때문이다. [Async](#async) 참조.
+
+**`AsyncSession` 아래에서도 위의 어느 것 하나 달라지지 않는다.** 경계 상태는
+`session.info` 에 산다. 그리고 `AsyncSession` 의 `info` 는 그것이 구동하는
+`Session` 의 `info` 를 복사한 것이 아니라 **문자 그대로 같은 dict** 이므로,
+어느 객체를 통해 접근하든 두 객체는 하나의 경계다. `install_boundary_guard`
+에 `AsyncSession` 을 넘기면 리스너는 그 안쪽 `Session` 에 붙고, 네 가지 쓰기
+형태가 전부 거기서 발생한다 — `await session.run_sync(...)` 로 닿는 `bulk_*`
+까지 포함해서다. 본문이 await 되는 경계는 코루틴이 시작될 때 열려 반환될 때
+정리되므로, 그 안의 모든 `await` 를 가로질러 트랜잭션을 붙들고 있다. 정적
+검사기의 규칙 7 (`external-await-in-boundary`) 이 다루는 것이 바로 이것이다.
+
+**모든 메시지는 위치를 함께 낸다.** 가드 이벤트는 쓰기를 만든 줄을 지목한다.
+경계가 *열리는* 순간의 거부 — 읽기 전용 진입점, 새어 들어온 상태, 반대쪽
+세션 타입 — 는 경계가 **선언된** 곳의 `path:line (Qualname)` 을 지목하고, 그
+줄에 그렇다고 적는다. 데코레이터는 호출자의 줄 번호를 알 방법이 없기 때문이다.
+
+### SQLite: BEGIN 제어를 드라이버에게서 가져오기
+
+pysqlite 와 aiosqlite 는 DML 을 보기 전까지 `BEGIN` 을 내보내지 않는다. 첫 합류
+호출 전까지 **자기 쓰기를 하나도 내지 않은** 바깥 `@transactional` 은 그래서
+autocommit 상태로 안쪽 경계에 도착한다: `SAVEPOINT` 가 아무 트랜잭션 바깥에 놓이고, 그
+`RELEASE` 가 그대로 커밋해 버리며, 바깥의 롤백은 되돌릴 것을 찾지 못한다 —
+지워야 했던 실패에서 안쪽의 쓰기가 살아남는다. 위의 규칙 2 가 조용히 무너지게
+두는 대신, 그 합류는 `ConfigurationError` 를 내고 고치는 법을 함께 건넨다:
+
+```python
+from sqlalchemy import event
+
+
+@event.listens_for(engine, "connect")
+def _disable_driver_begin(dbapi_connection, record):
+    dbapi_connection.isolation_level = None
+
+
+@event.listens_for(engine, "begin")
+def _emit_begin(conn):
+    conn.exec_driver_sql("BEGIN")
+```
+
+`AsyncEngine` 이라면 `engine.sync_engine` 에 걸어라 — Core 이벤트는 그 아래의
+동기 엔진에 산다. PostgreSQL 을 비롯한 다른 방언에는 이 설정이 필요 없다.
+드라이버가 첫 문장 전에 트랜잭션을 열기 때문이다.
+
+이 거부는 들리는 것보다 좁고, 그 범위를 알아 둘 값어치가 있다:
+
+- **SQLite 에서만, 그리고 *쓰기* 합류에서만.** 읽기 전용 합류는 아무것도 쓰지
+  않으므로 그 `RELEASE` 가 잃을 것도 없고, 아예 검사하지 않는다.
+- **바깥이 아직 자기 쓰기를 하나도 내지 않았을 때만.** `session.add(...)` 하나면
+  이미 안전하다: savepoint 를 열 때 먼저 flush 가 일어나고, 그 flush 가
+  트랜잭션을 시작하기 때문이다. 바깥이 이미 실행한 Core `insert()` 도
+  마찬가지다. **조회는 쓰기가 아니다** — `SELECT` 를 돌린 뒤 위임한 바깥도
+  그대로 거부된다. 이 드라이버에서 `SELECT` 는 트랜잭션을 열지 않기 때문이고,
+  거부 메시지도 그렇게 말한다.
 
 ## 서비스 조합
 
@@ -197,6 +395,11 @@ class SignupService:
 `register()` 가 그 예외를 삼켜도, 되돌려지는 것은 `place()` 가 쓴 것뿐이다
 — `User` 행은 정상적으로 커밋된다. "바깥이 안쪽의 실패를 삼켰다"가
 "안쪽의 부분 쓰기가 커밋됐다"로 바뀌는 일은 없다.
+
+이 예제는 SQLite 에서도 쓰인 그대로 동작한다: `register()` 가 위임하기 전에
+`User` 를 add 하고, 그 미확정 쓰기가 드라이버의 트랜잭션을 시작하기 때문이다.
+자기 쓰기를 하기 *전에* 위임하는 바깥이라면 엔진이 먼저 `BEGIN` 을 제어해야
+한다 — 위의 [SQLite](#sqlite-begin-제어를-드라이버에게서-가져오기) 참조.
 
 > **Spring 에서 오셨다면?** txbound 가 의도적으로 다르게 동작하는 유일한
 > 지점이 여기다. Spring 의 REQUIRED 는 savepoint 를 열지 않는다 (그건
@@ -242,7 +445,10 @@ SQLite 주의사항이 둘 있다. 이 패턴을 처음 시험하는 곳이 대�
 위에 올라앉아 그 커밋이 호출자의 미확정 작업까지 커밋해 버린다 — 그리고
 호출자가 나중에 롤백해도 되돌릴 것이 남아 있지 않다. 눈에 보이지 않는
 실패라서 txbound 는 `ConfigurationError` 를 낸다. `@independent_transaction`
-을 타는 테스트는 파일(`sqlite:///./test.db`)이나 실제 DB 를 가리켜라.
+을 타는 테스트는 파일(`sqlite:///./test.db`)이나 실제 DB 를 가리켜라. 그리고 그
+파일 엔진에서 경계를 조합하기도 한다면
+[위의](#sqlite-begin-제어를-드라이버에게서-가져오기) `BEGIN` 제어 리스너 둘을
+함께 걸어라.
 
 **SQLite 는 행이 아니라 파일 전체를 잠근다.** 파일 기반 DB 에서, 바깥
 트랜잭션이 쓰기를 하나라도 flush 한 상태라면 독립 트랜잭션의 쓰기는 —
@@ -262,6 +468,28 @@ PostgreSQL 에서는 `lock_timeout="3s"` 가 기본값이라, 3번 결과가 풀
 읽기 전용 세션의 객체는 롤백 시점에 만료되므로, 반환된 엔티티는 첫 속성
 접근에서 `DetachedInstanceError` 를 낸다. (쓰기 쪽은 엔티티를 반환해도
 된다 — `expire_on_commit` 이 꺼져 있다.)
+
+`txbound.asyncio` 에서는 같은 데코레이터를 await 하면 된다:
+
+```python
+from txbound.asyncio import independent_transaction
+
+
+class AuditLog:
+    @staticmethod
+    @independent_transaction
+    async def record_failure(
+        session: AsyncSession, *, order_id: int, reason: str
+    ) -> None:
+        session.add(FailureRecord(order_id=order_id, reason=reason))
+```
+
+세션은 `async_session_factory` 슬롯에서 연다. 그리고 같은 이유로 같은 두 설정을
+거부한다: `async_scoped_session` 은 호출자 자신의 세션을 돌려주고, 커넥션을
+공유하는 풀은 호출자 자신의 커넥션을 돌려준다 — 인메모리
+`sqlite+aiosqlite://` URL 이 주는 것이 바로 그것이다 (`StaticPool`). 둘 다
+`ConfigurationError` 를 낸다. 스코프 레지스트리는 `configure()` 자체가 거부하므로
+경계까지 도달하지 못한다.
 
 ## 프레임워크 연동
 
@@ -291,6 +519,31 @@ def get_db_session(request: Request) -> Generator[Session, None, None]:
 DbSession = Annotated[Session, Depends(get_db_session)]
 ```
 
+async 의존성도 같은 네 호출이고, 필요한 자리에서만 await 한다:
+
+```python
+from collections.abc import AsyncGenerator
+from sqlalchemy.ext.asyncio import AsyncSession
+
+
+async def get_async_db_session(
+    request: Request,
+) -> AsyncGenerator[AsyncSession, None]:
+    session = AsyncSessionLocal()
+    # The AsyncSession itself — the guard attaches to the Session it drives,
+    # and mark_read_only_entrypoint writes to the info dict they share.
+    txbound.install_boundary_guard(session)
+    if request.method in READ_ONLY_METHODS:
+        txbound.mark_read_only_entrypoint(session)
+    try:
+        yield session
+    finally:
+        await session.close()
+
+
+AsyncDbSession = Annotated[AsyncSession, Depends(get_async_db_session)]
+```
+
 Flask 는 `before_request`/`teardown_request` 쌍에 같은 세 호출이면 된다
 (요청 시작에 생성 + 가드, teardown 에 `close()`), `request.method` 를 보고
 `mark_read_only_entrypoint` 를 거는 것까지 동일하다.
@@ -311,15 +564,81 @@ python -m txbound.check          # or: txbound-check
 | # | 규칙 | 잡는 것 | 설정 필요 |
 |---|---|---|---|
 | 1 | `manual-session-control` | `session.commit()` / `rollback()` / `close()` 직접 호출 — 함수가 커밋 시점을 스스로 정한다 | — |
-| 2 | `missing-boundary` | 쓰기를 포함한 함수에 경계 선언이 없다 | `scan_roots` |
+| 2 | `missing-boundary` | 쓰기를 포함한 함수에 경계 선언이 없다 — ORM 쓰기, `session.execute()` 를 통한 Core `insert()`/`update()`/`delete()` (체이닝 포함), 리터럴 `execute(text("INSERT ..."))`, `bulk_*` 호출 | `scan_roots` |
 | 3 | `independent-orm-param` | `@independent_transaction` 함수가 ORM 모델 파라미터를 받는다 | `model_patterns` |
 | 4 | `unguarded-session` | `install_boundary_guard` 없이 만들어진 세션 | `session_factories` |
 | 5 | `raw-connection` | `engine.connect()` / `session.connection()` — 세션을 우회해 런타임 가드에 보이지 않는다 | — |
-| 6 | `swallow-in-boundary` | 쓰기 경계 안에서 DB 예외를 삼킨다 (세션이 오염된 채 남는다; *savepoint* 를 둘러싼 삼킴은 안전하며 면제된다) | — |
-| 7 | `async-boundary` | `async def` 에 경계 데코레이터가 붙어 있다 | — |
+| 6 | `swallow-in-boundary` | 쓰기 경계 안에서 DB 예외를 삼킨다 — 세션이 오염된 채 남는다. savepoint 가 걸려 있으면 (`try` 가 명시적 `session.begin_nested()` 를 감싸거나, 그 안에 들어 있으면 — async 세계에서는 `async with`) 면제된다. `try` 안의 유일한 DB 호출이 선언된 **쓰기** 경계 (합류든 독립이든 — 각자 자기 실패를 격리한다) 이고 경계 자신의 세션을 건드리는 것이 하나도 없을 때도 면제된다 | — |
+| 7 | `external-await-in-boundary` | async 경계가 자기 세션이 아닌 것을 await 한다 (HTTP 호출, 큐 발행) — 왕복이 끝날 때까지 커넥션이 붙들려 있다. 스캔 대상 트리 어디엔가 선언된 **쓰기** 경계를 부르는 것은 면제된다 | — |
+| 8 | `unawaited-session-call` | `await` 를 빠뜨려 아예 실행되지 않는 `AsyncSession` 호출 — `execute(...)` 라면 쓰기가 사라지고 호출자는 성공을 본다. 경계 안의 `flush()` 라면 행 자체는 커밋이 저장하지만, 그 호출이 가져왔어야 할 id 가 없다 | — |
+| — | `unresolved-receiver` | `x.commit()` / `x.connection()` 인데 `x` 가 세션인지 검사기가 판단할 수 없다 — 조용히 넘어가는 대신 규칙 1 과 5 가 보고한다. 이름에 타입을 붙이거나 `unresolved_allowlist` 에 등록하라 | — |
 | — | `unused-ignore` | 아무것도 억제하지 않거나 규칙 이름을 지정하지 않은 ignore | — |
 
-규칙 1 과 5–7 은 설정이 필요 없지만 *파일* 은 필요하다. 루트를 하나도
+**0.2.0 에서 올리는 중이라면**, 예전에 보고하지 않던 것을 보고하는 규칙이 여럿
+있다. 코드를 그대로 두어도 초록불이던 빌드가 빨간불이 될 수 있다는 뜻이다.
+할 말이 가장 많은 둘은 아래에 따로 적었고, 나머지는 한 줄씩:
+
+- **규칙 2** 는 예전에 놓치던 쓰기 두 모양을 잡는다 — 체이닝된 Core DML 호출
+  (`execute(insert(...).values(...))`, `update`/`delete` 도 같다) 과 리터럴
+  `execute(text("INSERT ..."))`. 그리고 경계 데코레이터가 import 별칭으로
+  들어온 함수를 더는 보고하지 않는다.
+- **규칙 3** 은 그 별칭을 해석한다. 그래서 `from txbound import
+  independent_transaction as sync_it` 뒤에 숨어 있던, ORM 파라미터를 받는
+  `@independent_transaction` 이 이제 보고된다.
+- **규칙 7** 은 스캔 대상 트리에 선언된 경계를 부르는 것을 면제한다. 조합된
+  서비스 호출과 `@independent_transaction` 호출이 외부 왕복으로 보고되는 일이
+  사라진다. 이 면제는 **쓰기** 경계에서만 수확하므로,
+  `@transactional(read_only=True)` 접근자를 향한 `await self.repo.get(id)` 는
+  예전에 보고되지 않던 것이 이제 보고된다.
+- **규칙 6** 은 유일한 DB 호출이 선언된 쓰기 경계인 삼킴을 면제하고, 반대로
+  읽기 전용 안쪽 호출을 둘러싼 삼킴이나 경계 자신의 세션을 직접 건드리는
+  삼킴은 더 이상 면제하지 않는다.
+- **규칙 8** 의 `flush()` 메시지는 더 이상 쓰기가 사라진다고 말하지 않는다 —
+  경계 안이라면 행은 커밋이 저장하고, 깨지는 것은 그 호출이 가져왔어야 할
+  id 다.
+
+판정이 코드에 대해 틀렸다면 `# txbound: ignore[rule-name]` 주석이 탈출구다.
+애노테이션은 만능이 아니다: 검사기가 어떤 수신자를 세션으로 알아보지 못한
+경우에만 도움이 된다 — `self.repo: ReadRepo` 를 붙여도 규칙 7 은 조용해지지
+않고, 규칙 2 와 3 의 답은 타입이 아니라 각각 경계와 스칼라 파라미터다.
+
+> **규칙 8 — 빠뜨린 `await`.** 이 규칙이 보고하는 것은 실제로 일어나는
+> 조용한 쓰기 유실이다: `await` 없는 `session.execute(...)` 는 코루틴을 만들어
+> 그대로 버리므로 문장이 실행되지 않고, 경계는 빈 트랜잭션을 커밋하며,
+> 호출자는 성공을 본다. 런타임 가드는 구조적으로 이것을 볼 수 없다 —
+> 관측할 문장 자체가 없다 — 그래서 여기에 있다. 판정이 틀렸다면
+> `# txbound: ignore[unawaited-session-call]` 이 그 줄만의 탈출구다.
+>
+> 커버리지는 검사기가 확신할 수 있는 지점에서 멈춘다. 수신자가 `AsyncSession`
+> 으로 해석되어야 한다 — 그것으로 애노테이트된 파라미터나 속성이면 되고, 위의
+> `AsyncDbSession` 같은 별칭을 거쳐도 된다. 모듈 수준 별칭은 그 모듈이 직접
+> **정의**했거나 이름으로 **import** 한 경우 (`from .deps import
+> AsyncDbSession`) 따라간다. 별칭이 사슬로 이어져 있어도, `__init__.py` 를 통해
+> 재수출된 것이어도 따라간다. 따라가지 않는 것은 셋이다: 그 모듈이 정의하지도
+> import 하지도 않은 이름, 그 모듈이 스스로 바인딩한 이름 (자기 `class`, `def`,
+> 대입이 언제나 이긴다), 그리고 점으로 이어 쓴 참조 (`import app.deps` 뒤의
+> `db: app.deps.AsyncDbSession`). 그리고 그 결과가 `async def` 안에서
+> 버려져야 한다. 이 별칭 해석은 이 규칙만의 것이 아니다 — 규칙 1, 2, 5, 7 도
+> 같은 표를 통해 수신자를 읽는다.
+>
+> 구체적으로 `AsyncSession` 임을 보일 수 없는 수신자는, 팩토리 호출로만
+> 만들어진 것 (`db = AsyncSessionLocal()`) 을 포함해 **보고하지 않는다**:
+> 동기 `Session` 의 `flush()`/`delete()` 는 `None` 을 돌려주고 이미 실행된
+> 뒤이므로, 그것까지 잡으면 소음이 된다. 이 규칙은 소음보다 침묵 쪽으로
+> 기울므로, 통과했다는 것이 빠뜨린 `await` 가 하나도 없다는 증명은 아니다.
+
+> **규칙 7 — `async-boundary` 에서 이름이 바뀌었다.** 1.0.0 이전에는 `async def`
+> 에 붙은 경계를 전부 잡았다. 이제 그 모양은 지원되므로, 규칙은 원래 대리하고
+> 있던 위험 자체를 겨냥하도록 방향을 다시 잡고 이름도 함께 바뀌었다. 빨간불이던
+> 빌드 일부가 초록불이 된다. 다만 0.2.0 에서 넘어온
+> `# txbound: ignore[async-boundary]` 주석은 이제 없는 규칙 이름을 가리키며,
+> 알 수 없는 규칙을 가리키는 ignore 는 `unused-ignore` 로 보고되고
+> **1 로 종료한다** —
+> 파일에 다른 위반이 하나도 없어도 그렇다. `async def` 에 붙은 경계를 봐주던
+> 주석이라면 지워라. 그 줄이 정말로 자기 세션이 아닌 것을 await 한다면
+> `external-await-in-boundary` 로 이름을 바꿔라.
+
+규칙 1 과 5–8 은 설정이 필요 없지만 *파일* 은 필요하다. 루트를 하나도
 설정하지 않으면 체커는 아무 파일도 훑지 않으므로, 통과를 출력하는 대신
 "아무것도 검사하지 않았다" 고 보고하고 **1 로 종료한다**. 0 개 파일을
 스캔한 게이트가 초록불이어서는 안 된다.
@@ -331,7 +650,7 @@ python -m txbound.check          # or: txbound-check
 [tool.txbound.check]
 scan_roots = ["myapp/services"]         # rule 2: code that must declare boundaries
 scan_files = ["myapp/tasks.py"]         # single files to scan, same rules
-entrypoint_roots = ["myapp/api"]        # rules 1 & 4-7 additionally look here
+entrypoint_roots = ["myapp/api"]        # rules 1 & 4-8 additionally look here
 model_patterns = ["myapp/**/models"]    # rule 3: model directories or .py files (glob)
 session_factories = ["SessionLocal"]    # rule 4: what creates sessions
 exempt_roots = ["myapp/migrations"]     # suppression — applies to every rule
@@ -377,29 +696,32 @@ PyPI 에 Spring 스타일 트랜잭션 패키지가 둘 더 있다. 서로 다�
 
 |  | `sqlalchemy-transactional` | `transactional-sqlalchemy` | **this package** |
 |---|---|---|---|
-| Session style | async only | sync + async | **sync only** |
+| Session style | async only | sync + async | **sync + async** |
 | Propagation | REQUIRED, REQUIRES_NEW | REQUIRED, REQUIRES_NEW, NESTED | REQUIRED, REQUIRES_NEW |
 | Write outside a boundary | silently lost | silently lost | **`BoundaryError`** |
 | Joined inner boundary | — | opt-in via `NESTED` | **savepoint-isolated automatically** |
 | Read-only boundaries | — | — | **writes rejected** |
-| Static checks | — | — | **7 rules, pre-commit/CI** |
+| Static checks | — | — | **8 rules, pre-commit/CI** |
 
 `sqlalchemy-transactional` 1.0.3, `transactional-sqlalchemy` 0.1.9 기준
 (2026-08 비교).
 
-## Async 지원
-
-이번 릴리스는 동기 전용이다. `AsyncSession` 은 아직 지원하지 않는다 —
-조용히 실패하는 대신 예외를 낸다. async 지원은 후속 릴리스로 계획돼 있다.
-그때까지, 스택이 끝까지 async 라면 위 두 패키지가 오늘 `AsyncSession` 을
-다루므로 그쪽이 맞다. async 가 가장자리에만 있다면 이벤트 루프 밖에서 도는
-동기 세션 (`asyncio.to_thread`, 또는 동기 워커) 으로 txbound 를 그대로 쓸
-수 있다.
+이 패키지 열에 적힌 것은 전부 양쪽 세계에서 그대로 성립한다. 런타임 가드,
+합류한 안쪽 경계의 자동 savepoint 격리, `read_only` 경계 안 쓰기의 거부는
+`AsyncSession` 아래에서도 `Session` 아래에서와 똑같이 동작하고, 여덟 개의 정적
+규칙 중 둘은 async 코드를 위해 존재한다. `txbound.asyncio` 는 축소판이 아니라
+같은 어휘를 await 하는 것이다.
 
 ## 요구사항
 
 - Python 3.11+
 - SQLAlchemy 2.0+
+- `txbound.asyncio` 에는 `asyncio` extra
+  (`pip install "transactional-boundary[asyncio]"`) 가 필요하다. SQLAlchemy
+  자신의 `asyncio` extra 를, 따라서 `greenlet` 을 함께 끌고 온다. 여기에 원하는
+  async 드라이버 (`asyncpg`, `aiosqlite`, …) 를 더하면 된다. 동기 전용 스택에는
+  아무것도 필요 없다: 동기 쪽 코드는 `sqlalchemy.ext.asyncio` 를 import 하지
+  않는다.
 
 ## License
 

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "transactional-boundary"
-version = "0.2.0"
+version = "1.0.0"
 description = "Spring-style declarative transaction boundaries for SQLAlchemy — enforced at runtime, not by convention"
 readme = "README.md"
 license = "MIT"

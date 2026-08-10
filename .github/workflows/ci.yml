@@ -44,6 +44,7 @@ jobs:
         run: pytest -q
 
       - name: Verify PostgreSQL tests actually ran
+        timeout-minutes: 10
         env:
           TXBOUND_POSTGRES_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/postgres
         run: |
@@ -53,7 +54,7 @@ jobs:
           # sqlite silently false-passes the savepoint contract, so a skipped
           # postgres suite must fail the build rather than look green.
           pytest tests/test_postgres.py -q --no-header -rN | tee /tmp/pg.txt
-          grep -qE '[0-9]+ passed' /tmp/pg.txt
+          grep -qE '[1-9][0-9]* passed' /tmp/pg.txt
           ! grep -q 'skipped' /tmp/pg.txt
 
       - name: Verify the combination matrices actually ran
@@ -64,8 +65,30 @@ jobs:
           # sizes, and this asserts the file itself was collected at all.
           set -o pipefail
           pytest tests/test_matrix.py -q --no-header -rN | tee /tmp/matrix.txt
-          grep -qE '1[0-9][0-9] passed' /tmp/matrix.txt
+          grep -qE '[1-9][0-9]* passed' /tmp/matrix.txt
           ! grep -q 'skipped' /tmp/matrix.txt
+
+      - name: Verify the async PostgreSQL tests actually ran
+        timeout-minutes: 10
+        env:
+          TXBOUND_POSTGRES_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/postgres
+        run: |
+          # The async suite derives its URL from the synchronous one. A typo in
+          # that derivation skips this file silently, and sqlite would go on
+          # false-passing the savepoint contract exactly as it does for sync.
+          set -o pipefail
+          pytest tests/test_postgres_async.py -q --no-header -rN | tee /tmp/pg-async.txt
+          grep -qE '[1-9][0-9]* passed' /tmp/pg-async.txt
+          ! grep -q 'skipped' /tmp/pg-async.txt
+
+      - name: Verify the async matrices actually ran
+        run: |
+          # Generated from itertools.product, so an axis emptied by accident
+          # produces zero cases and still reports green.
+          set -o pipefail
+          pytest tests/test_matrix_async.py -q --no-header -rN | tee /tmp/matrix-async.txt
+          grep -qE '[1-9][0-9]* passed' /tmp/matrix-async.txt
+          ! grep -q 'skipped' /tmp/matrix-async.txt
 
       - name: Verify the typing contract actually ran
         run: |
@@ -74,7 +97,7 @@ jobs:
           # a py.typed package quietly go back to erasing its users' types.
           set -o pipefail
           pytest tests/test_typing.py -q --no-header -rN | tee /tmp/typing.txt
-          grep -qE '[0-9]+ passed' /tmp/typing.txt
+          grep -qE '[1-9][0-9]* passed' /tmp/typing.txt
           ! grep -q 'skipped' /tmp/typing.txt
 
       - name: Dogfood the checker
@@ -101,3 +124,13 @@ jobs:
             exit 1
           fi
           grep -q missing-boundary /tmp/probe.txt
+          # And an async probe: rule 8 is the one addition in 1.0.0 that can
+          # turn a green build red, so it must provably fire.
+          mkdir -p /tmp/checker-probe-async/app
+          printf '[tool.txbound.check]\nscan_roots = ["app"]\n' > /tmp/checker-probe-async/pyproject.toml
+          printf 'from sqlalchemy.ext.asyncio import AsyncSession\nasync def work(session: AsyncSession):\n    session.execute(stmt)\n' > /tmp/checker-probe-async/app/svc.py
+          if txbound-check --root /tmp/checker-probe-async --list > /tmp/probe-async.txt; then
+            echo "checker passed a project with a known async violation"
+            exit 1
+          fi
+          grep -q unawaited-session-call /tmp/probe-async.txt
