@@ -270,6 +270,32 @@ def test_write_after_read_only_join_returns_still_commits(service, session_facto
     )
 
 
+def test_read_only_join_does_not_revert_an_autoflush_change_made_inside_it(
+    service, session_factory
+):
+    """A read-only join's restore must put back only WRITABLE, not autoflush.
+
+    autoflush belongs to whoever owns the boundary -- the outer set it on
+    entry, and only the outer's own exit should ever touch it again. If the
+    join's restore also reverted autoflush, a change made during the joined
+    stretch (deliberately, or as a side effect of something it called) would
+    be silently undone the instant the join returns, even though the join
+    never owned that flag in the first place.
+    """
+
+    class Nested(OrderService):
+        @transactional
+        def outer(self):
+            self.flip_autoflush_off()
+            return self.session.autoflush
+
+        @transactional(read_only=True)
+        def flip_autoflush_off(self):
+            self.session.autoflush = False
+
+    assert Nested(service.session).outer() is False
+
+
 def test_read_only_leaving_pending_changes_fails_loudly(session_factory):
     session = session_factory()
     install_boundary_guard(session)
@@ -444,5 +470,4 @@ def test_the_async_rejection_says_what_to_do_instead(session_factory):
 
     message = str(exc.value)
     assert "asyncio.to_thread" in message, message
-    assert "synchronous function" in message, message
-    assert "next release" in message, message
+    assert "txbound.asyncio" in message, message

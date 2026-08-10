@@ -85,42 +85,20 @@ def test_commits_independently_of_outer_rollback(session_factory):
 # --------------------------------------------------------------------------- #
 # Critical 2 — a scoped_session factory must not defeat REQUIRES_NEW          #
 # --------------------------------------------------------------------------- #
-def test_scoped_session_factory_is_rejected_before_any_damage(session_factory):
+def test_a_scoped_session_never_gets_as_far_as_a_boundary(session_factory):
     """A ``scoped_session`` (Flask-SQLAlchemy's ``db.session``, for instance)
-    hands back the *same* session on every call. If ``configure()`` is given
+    hands back the *same* session on every call. If ``configure()`` accepted
     one, ``@independent_transaction`` would receive the caller's own session
     instead of a fresh one — REQUIRES_NEW silently degrading to nothing.
 
-    This must be rejected the moment ``_separate_session_boundary`` sees it, before it
-    commits anything, closes anything, or touches ``DEPTH``/``WRITABLE``.
+    Refused at registration (see ``_reject_scoped_session``), so no boundary
+    can be reached with one installed and the outcome does not depend on which
+    call happened to take the scoped session first.
     """
     scoped = scoped_session(session_factory)
     reset()
-    configure(session_factory=scoped)
-
-    class S:
-        def __init__(self, session):
-            self.session = session
-
-        @independent_transaction
-        def audit(self, session, *, label):
-            session.add(Order(label=label))
-
-        @transactional
-        def work(self):
-            self.session.add(Order(label="outer-write"))
-            self.audit(label="should-never-run")
-            raise ValueError("outer fails -> everything should roll back")
-
-    outer_session = scoped()
-    install_boundary_guard(outer_session)
-
     with pytest.raises(ConfigurationError, match="scoped_session"):
-        S(outer_session).work()
-
-    # Regardless of the ConfigurationError, @transactional's own rollback
-    # must still undo the outer's write -- nothing survives.
-    assert session_factory().query(Order).count() == 0
+        configure(session_factory=scoped)
     scoped.remove()
 
 
@@ -339,9 +317,9 @@ def test_async_session_factory_is_rejected():
     unconditionally, and SQLAlchemy's own event system already raises
     ``NotImplementedError("asynchronous events are not implemented...")``
     for an ``AsyncSession`` -- so this already failed loudly. But that raw
-    message never says what txbound supports, that a following release will,
-    or what to do now, so the match below pins the *replacement* message,
-    not merely "some NotImplementedError happened".
+    message never says what txbound supports or what to do now, so the match
+    below pins the *replacement* message, not merely "some NotImplementedError
+    happened".
     """
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -352,7 +330,7 @@ def test_async_session_factory_is_rejected():
     def fn(session):
         session.add(Order(label="a"))
 
-    with pytest.raises(NotImplementedError, match="following release"):
+    with pytest.raises(NotImplementedError, match="txbound.asyncio"):
         fn()
     reset()
 

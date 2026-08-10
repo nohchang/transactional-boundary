@@ -19,25 +19,35 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import inspect
-import re
-import warnings
 from collections.abc import Callable
 from typing import Any, Concatenate, ParamSpec, Protocol, TypeVar, overload
 
 from sqlalchemy.orm import Session
 
+from ._boundary import (
+    _LOCK_TIMEOUT_UNSET,
+    enter_owning,
+    enter_read_only_join,
+    leave_owning,
+    lock_timeout_statement,
+    outer_is_writable,
+    reject_deferred_body_function,
+    reject_leaked_state,
+    reject_read_only_pending,
+    reject_savepoint_outside_transaction,
+    require_session_first_and_keyword_only,
+    resolve_ownership,
+    restore_writable,
+    savepoint_needs_begin_check,
+    validate_lock_timeout,
+)
 from ._config import ConfigurationError, get_session_factory
 from ._guard import (
-    DEPTH,
-    WRITABLE,
-    BoundaryError,
-    boundary_depth,
+    declaration_site,
     format_message,
     install_boundary_guard,
     is_async_session,
     is_fresh_session,
-    is_read_only_entrypoint,
     looks_like_session,
     pending_write_summary,
     shared_connection_pool_name,
@@ -111,41 +121,12 @@ def transactional(fn: F | None = None, *, read_only: bool = False) -> Any:
     """
 
     def decorate(func: F) -> F:
-        _reject_deferred_body_function(func)
+        reject_deferred_body_function(func, decorator="@transactional")
 
         def prepare(args: tuple) -> tuple[Session, bool]:
             """Resolve the session and decide "am I the owner?"."""
             session = resolve_session(func, args)
-            if not read_only and is_read_only_entrypoint(session):
-                raise BoundaryError(
-                    format_message(
-                        "Cannot open a write transaction on a session its "
-                        "entrypoint declared read-only "
-                        "(mark_read_only_entrypoint).",
-                        "If this only reads, use "
-                        "@transactional(read_only=True).",
-                        "If it must write, stop marking this entrypoint "
-                        "read-only — for HTTP that usually means moving the "
-                        "work out of a GET/HEAD/OPTIONS handler.",
-                        "If a read-only entrypoint genuinely must record "
-                        "something, use @independent_transaction.",
-                        where=func.__qualname__,
-                    )
-                )
-            if boundary_depth(session) > 0:
-                if not read_only and not session.info.get(WRITABLE):
-                    raise BoundaryError(
-                        format_message(
-                            "Cannot open a write transaction inside a "
-                            "read-only transaction.",
-                            "Drop read_only from the enclosing boundary.",
-                            "If the outer boundary is correctly read-only, "
-                            "move this call outside it.",
-                            where=func.__qualname__,
-                        )
-                    )
-                return session, False
-            return session, True
+            return session, resolve_ownership(session, func, read_only=read_only)
 
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -153,7 +134,7 @@ def transactional(fn: F | None = None, *, read_only: bool = False) -> Any:
             if not is_owner:
                 with _joined_boundary(session, func, read_only=read_only):
                     return func(*args, **kwargs)
-            with _owning_boundary(session, read_only=read_only) as commit:
+            with _owning_boundary(session, func, read_only=read_only) as commit:
                 result = func(*args, **kwargs)
                 commit()
                 return result
@@ -206,8 +187,7 @@ def _joined_boundary(session: Session, func: Callable[..., Any], *, read_only: b
     by ``prepare``'s own read-only-boundary check, before ``_joined_boundary`` is ever
     entered.)
     """
-    outer_writable = bool(session.info.get(WRITABLE)) and isinstance(session, Session)
-    if not outer_writable:
+    if not outer_is_writable(session):
         # Either the whole enclosing stack is already read-only, or session
         # is a stand-in (a mock in a unit test) — there is no write to
         # isolate, so run as-is.
@@ -215,11 +195,23 @@ def _joined_boundary(session: Session, func: Callable[..., Any], *, read_only: b
         return
 
     if not read_only:
+        if savepoint_needs_begin_check(session):
+            # Both calls are what ``begin_nested()`` does on the next line
+            # anyway: it flushes the outer's pending state before emitting
+            # SAVEPOINT, and that flush is what starts the driver's
+            # transaction. Doing it here changes no SQL and no ordering — it
+            # only moves the measurement to after the thing being measured.
+            # The flush passes the guard because this arm runs only under a
+            # writable outer (``outer_is_writable`` above), which is the
+            # outer's own legitimate write reaching the database a line early,
+            # exactly as ``begin_nested()`` would have sent it.
+            session.flush()
+            raw = session.connection().connection.driver_connection
+            reject_savepoint_outside_transaction(raw, func)
         with session.begin_nested():
             yield
         return
 
-    previous_writable = session.info.get(WRITABLE)
     # WRITABLE flips to False *inside* the `with` block, after
     # begin_nested() has done its own pre-savepoint flush (see the
     # docstring above) — not before entering it. That flush is of the
@@ -227,7 +219,7 @@ def _joined_boundary(session: Session, func: Callable[..., Any], *, read_only: b
     # make the guard see that flush happen while WRITABLE is already False
     # and reject the outer's own write as if it were this stretch's.
     with session.begin_nested():
-        session.info[WRITABLE] = False
+        saved = enter_read_only_join(session)
         try:
             yield
             # A write with no intervening flush (session.add() alone) never
@@ -238,23 +230,17 @@ def _joined_boundary(session: Session, func: Callable[..., Any], *, read_only: b
             # clean RELEASE on the way out would let that state ride along
             # to the outer's eventual commit.
             pending = pending_write_summary(session)
-            if pending:
-                raise BoundaryError(
-                    format_message(
-                        "A read-only transaction left uncommitted changes: "
-                        f"{pending}",
-                        "If the change is correct, drop read_only from "
-                        "@transactional(read_only=True).",
-                        "If this should only read, remove the "
-                        "session.add/delete calls.",
-                    )
-                )
+            reject_read_only_pending(
+                pending,
+                subject="transaction",
+                decorator="@transactional(read_only=True)",
+            )
         finally:
-            session.info[WRITABLE] = previous_writable
+            restore_writable(session, saved)
 
 
 @contextlib.contextmanager
-def _owning_boundary(session: Session, *, read_only: bool):
+def _owning_boundary(session: Session, func: Callable[..., Any], *, read_only: bool):
     """The stretch that owns the boundary. Calls the ``commit`` it hands out
     once the body finishes.
 
@@ -263,40 +249,13 @@ def _owning_boundary(session: Session, *, read_only: bool):
     on a session the entrypoint (or earlier code) already queried raises "A
     transaction is already begun". ``commit()`` finalizes an implicitly
     begun transaction fine, so this dead end does not exist for it.
+
+    ``func`` is carried only so that the leaked-state refusal can say which
+    boundary declined to open over the state — that message named no location
+    at all before.
     """
-    # The guard in _guard.py only sees writes that reach the database (a
-    # flush, a Core/text DML execute). A session.add() that is never flushed
-    # produces no event at all — it sits in session.new, invisible to the
-    # guard, until *something* flushes this session. If that something is
-    # this boundary turning autoflush on, the orphaned add() commits right
-    # alongside this boundary's own legitimate write, and it does so with no
-    # error at any point. This boundary did not create that state and has no
-    # way to tell "was this meant to be part of me" from "this leaked in from
-    # outside" — so it refuses to open over it rather than guessing. Checked
-    # here (not disposed of) because unlike the guard's rejection, this state
-    # was never declared illegitimate — it is not this boundary's call to
-    # discard someone else's pending work, only to decline owning it.
-    pending = pending_write_summary(session)
-    if pending:
-        raise BoundaryError(
-            format_message(
-                "This session already has uncommitted changes from outside "
-                f"this boundary: {pending}.",
-                "A boundary only commits work done inside it. Flush or "
-                "roll back the session before opening a new boundary on it.",
-                "If this state belongs to an enclosing boundary, this "
-                "function is being called incorrectly as the top-level "
-                "entry point — call it from inside that boundary instead.",
-            )
-        )
-    previous_autoflush = session.autoflush
-    previous_writable = session.info.get(WRITABLE, False)
-    session.info[DEPTH] = boundary_depth(session) + 1
-    session.info[WRITABLE] = not read_only
-    # In a write boundary, let "write then immediately read" work without an
-    # explicit flush. Values the DB assigns (sequence ids, server defaults)
-    # still need a flush().
-    session.autoflush = not read_only
+    reject_leaked_state(session, func)
+    saved = enter_owning(session, read_only=read_only)
 
     def commit() -> None:
         if read_only:
@@ -309,17 +268,11 @@ def _owning_boundary(session: Session, *, read_only: bool):
             # loudly instead.
             pending = pending_write_summary(session)
             session.rollback()
-            if pending:
-                raise BoundaryError(
-                    format_message(
-                        "A read-only transaction left uncommitted changes: "
-                        f"{pending}",
-                        "If the change is correct, drop read_only from "
-                        "@transactional(read_only=True).",
-                        "If this should only read, remove the "
-                        "session.add/delete calls.",
-                    )
-                )
+            reject_read_only_pending(
+                pending,
+                subject="transaction",
+                decorator="@transactional(read_only=True)",
+            )
             return
         # If commit() itself fails (a constraint violation, say), the except
         # clause below also catches that and rolls back — the session is
@@ -332,9 +285,7 @@ def _owning_boundary(session: Session, *, read_only: bool):
         session.rollback()
         raise
     finally:
-        session.info[DEPTH] = boundary_depth(session) - 1
-        session.info[WRITABLE] = previous_writable
-        session.autoflush = previous_autoflush
+        leave_owning(session, saved)
 
 
 def resolve_session(func: Callable[..., Any], args: tuple) -> Session:
@@ -384,7 +335,8 @@ def _reject_async_session(obj: object, func: Callable[..., Any]) -> None:
     just returns an unawaited coroutine and commits nothing — silently,
     except for a ``RuntimeWarning`` most applications never surface.
 
-    Async is not supported this release, so this is rejected here — in
+    The synchronous decorators cannot drive an AsyncSession — that is what
+    ``txbound.asyncio`` is for — so this is rejected here — in
     ``resolve_session`` before a boundary ever opens on it, and in
     ``_separate_session_boundary`` before it is stamped with any boundary state at all.
     """
@@ -392,76 +344,14 @@ def _reject_async_session(obj: object, func: Callable[..., Any]) -> None:
         return
     raise NotImplementedError(
         format_message(
-            f"{func.__qualname__} received an AsyncSession. AsyncSession is "
-            "not supported in this release — only a synchronous Session is.",
-            "Support for AsyncSession is planned for a following release.",
-            "For now, use a synchronous Session (sessionmaker(bind=engine)) "
-            "here, and run it off the event loop (asyncio.to_thread, or a "
-            "sync worker) if the rest of your call chain is async.",
-            where=func.__qualname__,
-        )
-    )
-
-
-def _reject_deferred_body_function(
-    func: Callable[..., Any], *, decorator: str = "@transactional"
-) -> None:
-    """Reject a function whose body does not run when it is called.
-
-    Three kinds share one failure. Calling a generator function, an async
-    generator function, or an ``async def`` does not execute the body — it
-    hands back a generator or a coroutine, and the body runs later, on the
-    caller's schedule. A boundary wrapped around *that call* therefore commits
-    (or rolls back) an empty session and closes immediately, and the body —
-    where the reads and writes actually are — runs entirely after the boundary
-    is gone. Nothing raises anywhere. The call returns what looks like a
-    successful result and the write is simply lost.
-
-    Named for the shared property rather than for generators, because
-    ``async def`` was the case the old name did not cover and the omission was
-    invisible: a plain coroutine function reports ``False`` from *both*
-    ``isgeneratorfunction`` and ``isasyncgenfunction``, so it fell straight
-    through the check into exactly the silent loss described above.
-
-    Caught at decoration time, so this fails at import rather than the first
-    time the function is called.
-    """
-    if inspect.isasyncgenfunction(func):
-        kind, article = "async generator function", "an"
-    elif inspect.isgeneratorfunction(func):
-        kind, article = "generator function", "a"
-    elif inspect.iscoroutinefunction(func):
-        raise TypeError(
-            format_message(
-                f"{decorator} cannot be applied to {func.__qualname__} — it "
-                "is an async function.",
-                "Calling an async function does not run its body; it returns "
-                "a coroutine. The boundary commits an empty session and "
-                "closes before the body — the part that does the work — ever "
-                "runs, so the write is lost with no error anywhere.",
-                "AsyncSession is not supported in this release. Move the "
-                "database work into a synchronous function, put "
-                f"{decorator} on that function, and call it from your async "
-                "code with asyncio.to_thread(...).",
-                "Async boundaries are planned for the next release.",
-                where=func.__qualname__,
-            )
-        )
-    else:
-        return
-    raise TypeError(
-        format_message(
-            f"{decorator} cannot be applied to {func.__qualname__} — it is "
-            f"{article} {kind}.",
-            "Calling a generator function does not run its body; it only "
-            "returns a generator object. A boundary around that call "
-            "commits an empty session and returns before the body — the "
-            "part that actually does the work — ever runs.",
-            f"Put the boundary around each step instead: call a "
-            f"{decorator}-decorated helper from inside the generator's "
-            "loop, or make this function eager (build and return a list) so "
-            "the boundary actually wraps its execution.",
-            where=func.__qualname__,
+            f"{func.__qualname__} received an AsyncSession. The synchronous "
+            "decorators drive a Session only.",
+            "Use txbound.asyncio: from txbound.asyncio import transactional, "
+            "independent_transaction.",
+            "If the rest of this call chain is synchronous, use a Session "
+            "(sessionmaker(bind=engine)) here instead and run it off the "
+            "event loop with asyncio.to_thread(...).",
+            where=declaration_site(func),
         )
     )
 
@@ -469,15 +359,6 @@ def _reject_deferred_body_function(
 # --------------------------------------------------------------------------- #
 # @independent_transaction — REQUIRES_NEW                                     #
 # --------------------------------------------------------------------------- #
-# "3s" is the default, but we must be able to tell "the user typed 3s" from
-# "the user typed nothing" — only the first deserves a warning when the
-# dialect cannot honour it.
-_LOCK_TIMEOUT_DEFAULT = "3s"
-_LOCK_TIMEOUT_UNSET = object()
-# What PostgreSQL accepts for lock_timeout: an integer (milliseconds) or a
-# number with a unit. Anything else is rejected before it can reach the
-# interpolated SET LOCAL statement in _apply_lock_timeout.
-_LOCK_TIMEOUT_FORMAT = re.compile(r"\d+(\.\d+)? ?(us|ms|s|min|h|d)?")
 
 
 # The parenthesised form has to accept the same two shapes the bare form does.
@@ -586,22 +467,11 @@ def independent_transaction(
     not lumped under the same default.
     """
     explicit = lock_timeout is not _LOCK_TIMEOUT_UNSET
-    timeout: str | None = _LOCK_TIMEOUT_DEFAULT if not explicit else lock_timeout  # type: ignore[assignment]
-    # The value is interpolated into ``SET LOCAL lock_timeout = '...'`` (the
-    # statement takes no bind parameters), so only a plain duration may pass.
-    # Checked at decoration time: a typo fails at import, not on the first
-    # contended lock in production.
-    if explicit and timeout is not None:
-        if not isinstance(timeout, str) or not _LOCK_TIMEOUT_FORMAT.fullmatch(timeout):
-            raise ValueError(
-                f"lock_timeout={timeout!r} is not a duration. Use a number "
-                "with an optional unit — '3s', '500ms', '1min' — or None "
-                "for no limit."
-            )
+    timeout = validate_lock_timeout(lock_timeout, explicit=explicit)
 
     def decorate(func: F) -> F:
-        _reject_deferred_body_function(func, decorator="@independent_transaction")
-        is_method = _require_session_first_and_keyword_only(func)
+        reject_deferred_body_function(func, decorator="@independent_transaction")
+        is_method = require_session_first_and_keyword_only(func)
 
         def checked_head(args: tuple) -> tuple:
             """Validate the positional arguments the caller passed and return
@@ -682,13 +552,11 @@ def _separate_session_boundary(
                 "In production, use the default pool — "
                 "create_engine(url, pool_size=...) — so every session checks "
                 "out its own connection.",
-                where=func.__qualname__,
+                where=declaration_site(func),
             )
         )
     install_boundary_guard(session)
-    session.info[DEPTH] = boundary_depth(session) + 1
-    session.info[WRITABLE] = not read_only
-    session.autoflush = not read_only
+    saved = enter_owning(session, read_only=read_only)
     # This session closes when the function returns. With the default
     # (expire_on_commit=True), the attributes of whatever gets returned would
     # expire at commit, and touching them after the session closes raises
@@ -705,17 +573,11 @@ def _separate_session_boundary(
             # letting it silently vanish on rollback.
             pending = pending_write_summary(session)
             session.rollback()
-            if pending:
-                raise BoundaryError(
-                    format_message(
-                        "A read-only independent transaction left "
-                        f"uncommitted changes: {pending}",
-                        "If the change is correct, drop read_only from "
-                        "@independent_transaction.",
-                        "If this should only read, remove the "
-                        "session.add/delete calls.",
-                    )
-                )
+            reject_read_only_pending(
+                pending,
+                subject="independent transaction",
+                decorator="@independent_transaction",
+            )
             return
         session.commit()
 
@@ -726,82 +588,21 @@ def _separate_session_boundary(
         session.rollback()
         raise
     finally:
-        session.info[DEPTH] = boundary_depth(session) - 1
-        session.info[WRITABLE] = False
+        # ``leave_owning`` restores both flags it saved -- not just
+        # ``WRITABLE`` as a hand-written reset would. On a session this
+        # function created one line earlier, the saved ``WRITABLE`` is
+        # already ``False``, so that half is unchanged from before; the
+        # ``autoflush`` restore is a no-op too, since the session closes
+        # right after and nothing reads it again.
+        leave_owning(session, saved)
         session.close()
 
 
 def _apply_lock_timeout(
     session: Session, lock_timeout: str | None, *, explicit: bool
 ) -> None:
-    """Limit lock waits on PostgreSQL.
+    statement = lock_timeout_statement(session, lock_timeout, explicit=explicit)
+    if statement is not None:
+        from sqlalchemy import text
 
-    ``None`` applies no limit — some paths exist specifically to wait for a
-    lock, such as serialising batch runs behind an advisory lock.
-
-    Other dialects cannot honour this. Passing through in silence would leave
-    a caller believing they have a bound on lock waits when they do not, so
-    an explicitly requested timeout says so. A default the caller never chose
-    stays quiet.
-    """
-    if lock_timeout is None:
-        return
-    bind = session.get_bind()
-    if bind.dialect.name != "postgresql":
-        if explicit:
-            warnings.warn(
-                f"lock_timeout={lock_timeout!r} has no effect on the "
-                f"{bind.dialect.name!r} dialect; only postgresql is "
-                "supported. Remove it, or expect no bound on lock waits "
-                "here.",
-                UserWarning,
-                stacklevel=5,
-            )
-        return
-    from sqlalchemy import text
-
-    session.execute(text(f"SET LOCAL lock_timeout = '{lock_timeout}'"))
-
-
-def _require_session_first_and_keyword_only(func: Callable[..., Any]) -> bool:
-    """Enforce the ``(session, *, ...)`` shape — checked at import time.
-
-    For a method, that is ``(self, session, *, ...)``. Either way, **there is
-    no place for a caller to pass a session in** — that is the whole point of
-    this check. A shared-session shape that cannot even be written down means
-    the mistake of passing in an ORM object from a different identity map, or
-    reading an outer uncommitted row, cannot happen in the first place.
-
-    Returns whether ``func`` is a method.
-    """
-    params = list(inspect.signature(func).parameters.values())
-    is_method = bool(params) and params[0].name in ("self", "cls")
-    rest = params[1:] if is_method else params
-
-    if not rest or rest[0].name != "session":
-        position = "second" if is_method else "first"
-        raise TypeError(
-            format_message(
-                f"The {position} parameter of @independent_transaction must "
-                "be 'session'.",
-                f"Rename the {position} parameter of {func.__qualname__} to "
-                "'session' — the decorator creates a separate session and "
-                "passes it there.",
-            )
-        )
-    # **kwargs is allowed — it cannot be passed positionally, so it does not
-    # defeat the purpose (leaving callers no place to pass a session in).
-    # *args is not allowed.
-    allowed = (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.VAR_KEYWORD)
-    for param in rest[1:]:
-        if param.kind not in allowed:
-            raise TypeError(
-                format_message(
-                    f"'{param.name}' in {func.__qualname__} must be "
-                    "keyword-only.",
-                    f"Change the signature to (session, *, {param.name}, "
-                    "...) — so callers cannot miss that this runs in a "
-                    "separate session.",
-                )
-            )
-    return is_method
+        session.execute(text(statement))

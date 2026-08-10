@@ -43,3 +43,32 @@ def test_sqlalchemy_names_are_not_reexported():
     """Importing txbound must not drag SQLAlchemy's namespace along with it."""
     assert "Session" not in txbound.__all__
     assert not hasattr(txbound, "Session")
+
+
+def test_the_async_module_exports_exactly_two_names():
+    import txbound.asyncio
+
+    assert sorted(txbound.asyncio.__all__) == [
+        "independent_transaction",
+        "transactional",
+    ]
+
+
+def test_the_root_package_did_not_grow_async_names():
+    """The two worlds stay in separate namespaces on purpose: inside each one
+    the vocabulary is still 'two decorators x one flag', with nothing to
+    remember about which is which."""
+    assert "async_transactional" not in txbound.__all__
+    assert not hasattr(txbound, "async_transactional")
+
+
+def test_importing_the_async_module_does_not_shadow_the_standard_library():
+    """``txbound/asyncio/`` is a package named after a stdlib module. Python 3
+    resolves ``import asyncio`` absolutely, so this holds -- but it is exactly
+    the kind of thing that is obvious until it is not."""
+    import asyncio
+
+    import txbound.asyncio
+
+    assert asyncio is not txbound.asyncio
+    assert asyncio.__name__ == "asyncio"

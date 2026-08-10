@@ -122,13 +122,14 @@ def _reported_lines(output: str) -> set[int]:
     return lines
 
 
-def _lines_marked(marker: str) -> set[int]:
-    # CONSUMER opens with a newline, so its first splitlines() entry is the
-    # empty line that becomes line 1 of the written file -- start=1 is what
-    # lines these numbers up with the ones mypy reports.
+def _lines_marked(marker: str, text: str = CONSUMER) -> set[int]:
+    # CONSUMER (or whichever snippet is passed) opens with a newline, so its
+    # first splitlines() entry is the empty line that becomes line 1 of the
+    # written file -- start=1 is what lines these numbers up with the ones
+    # mypy reports.
     return {
         number
-        for number, line in enumerate(CONSUMER.splitlines(), start=1)
+        for number, line in enumerate(text.splitlines(), start=1)
         if marker in line
     }
 
@@ -282,3 +283,74 @@ def test_every_decorator_application_type_checks(tmp_path):
         f"{len(errors)} of {len(_SHAPES) * (len(_FORMS_T) + len(_FORMS_I))} "
         f"generated cells fail to type-check:\n" + "\n".join(errors[:25])
     )
+
+
+# --------------------------------------------------------------------------- #
+# txbound.asyncio — the same contract, on AsyncSession                       #
+# --------------------------------------------------------------------------- #
+ASYNC_CONSUMER = '''
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from txbound.asyncio import independent_transaction, transactional
+
+
+class Svc:
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    @transactional
+    async def place(self, label: str) -> int:
+        return 1
+
+    @transactional(read_only=True)
+    async def count(self) -> int:
+        return 0
+
+    @independent_transaction
+    async def audit_method(self, session: AsyncSession, *, reason: str) -> None:
+        pass
+
+    # The parenthesised form on a *method* — the same combination CONSUMER's
+    # peek_method guards above. It once type-checked as an error while working
+    # perfectly at runtime, because the parenthesised overload described only
+    # the plain function shape (session, *, ...) and a method's leading self
+    # could not match it.
+    @independent_transaction(read_only=True)
+    async def peek_method(self, session: AsyncSession, *, key: str) -> int:
+        return 0
+
+
+@independent_transaction
+async def audit(session: AsyncSession, *, reason: str) -> None:
+    pass
+
+
+@independent_transaction(read_only=True)
+async def peek(session: AsyncSession, *, key: str) -> int:
+    return 0
+
+
+async def correct_calls(s: Svc) -> None:
+    n: int = await s.place("a")
+    m: int = await s.count()
+    await audit(reason="x")
+    k: int = await peek(key="x")
+    await s.audit_method(reason="x")
+    j: int = await s.peek_method(key="x")
+
+
+async def wrong_calls(s: Svc) -> None:
+    await s.place(123)                  # want-error: str expected
+    bad: str = await s.place("a")       # want-error: returns int, not str
+    await audit(object(), reason="x")   # want-error: the session is not passable
+'''
+
+
+def test_the_async_decorators_keep_the_signatures_they_wrap(tmp_path):
+    """Both halves matter here for the same reason they do for the sync
+    decorators: asserting only that the correct calls pass would hold just as
+    well if the decorator went back to returning Any."""
+    result = _run_mypy(tmp_path, ASYNC_CONSUMER)
+    reported = _reported_lines(result.stdout)
+    expected = _lines_marked("want-error", ASYNC_CONSUMER)
+    assert reported == expected, result.stdout
