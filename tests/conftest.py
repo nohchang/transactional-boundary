@@ -12,13 +12,17 @@ class Base(DeclarativeBase):
 class Order(Base):
     __tablename__ = "orders"
     id = Column(Integer, primary_key=True)
-    label = Column(String, nullable=False)
+    # A length, because MySQL and MariaDB refuse to build a VARCHAR without
+    # one. SQLite and PostgreSQL are indifferent, so this costs the existing
+    # suites nothing and lets tests/test_mysql.py share these models rather
+    # than declaring a second, drifting pair.
+    label = Column(String(255), nullable=False)
 
 
 class User(Base):
     __tablename__ = "users"
     id = Column(Integer, primary_key=True)
-    name = Column(String, nullable=False)
+    name = Column(String(255), nullable=False)
 
 
 @pytest.fixture
