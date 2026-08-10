@@ -350,3 +350,67 @@ def test_boundary_refuses_to_open_over_pending_state_from_outside(
     assert names == [], (
         f"neither the orphan nor the legitimate write should be committed, got {names}"
     )
+
+
+# --------------------------------------------------------------------------- #
+# add() then commit() — the guard's own disposal must not raise first          #
+# --------------------------------------------------------------------------- #
+def test_add_then_commit_outside_a_boundary_still_reaches_boundary_error(
+    session_factory,
+):
+    """``session.add(...)`` followed by ``session.commit()`` is the first thing
+    anyone tries after installing this package.
+
+    That flush happens inside ``SessionTransaction._prepare_impl()``, where
+    ``session.rollback()`` is illegal. The rollback used to raise
+    ``IllegalStateChangeError`` before the ``BoundaryError`` was constructed,
+    so the caller got a SQLAlchemy state-machine error with ``txbound`` in the
+    traceback instead of the message on the front page of the README.
+    """
+    session = session_factory()
+    install_boundary_guard(session)
+    session.add(Order(label="commit-leak"))
+    with pytest.raises(BoundaryError, match="outside a transaction boundary") as exc:
+        session.commit()
+    assert "where: " in str(exc.value)
+    assert "Add @transactional" in str(exc.value)
+
+
+def test_the_rejected_write_does_not_survive_the_commit_that_triggered_it(
+    session_factory,
+):
+    """The disposal is the other half of the fix, and the half that was also
+    lost: a failed ``_prepare_impl`` leaves ``session.new`` exactly as it was,
+    so before this the rejected row sat on the session and rode out on whatever
+    committed next — the caught-and-continued worker loop the disposal comment
+    describes.
+    """
+    session = session_factory()
+    install_boundary_guard(session)
+    session.add(Order(label="rejected"))
+    with pytest.raises(BoundaryError):
+        session.commit()
+
+    assert list(session.new) == []
+    assert pending_write_summary(session) is None
+
+    @transactional
+    def legitimate(session):
+        session.add(Order(label="kept"))
+
+    legitimate(session)
+    session.close()
+    assert [o.label for o in session_factory().query(Order).all()] == ["kept"]
+
+
+def test_a_flush_rejection_still_rolls_back_rather_than_expunging(session_factory):
+    """The fallback must stay a fallback. Where ``rollback()`` is legal it is
+    still what disposes, so a rejection outside any commit leaves no
+    transaction hanging open on the connection."""
+    session = session_factory()
+    install_boundary_guard(session)
+    session.add(Order(label="x"))
+    with pytest.raises(BoundaryError):
+        session.flush()
+    assert list(session.new) == []
+    assert session.in_transaction() is False

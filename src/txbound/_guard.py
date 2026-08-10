@@ -17,11 +17,14 @@ for safety instead of getting both.
 from __future__ import annotations
 
 import inspect
+import sys
 import weakref
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Delete, Insert, TextClause, Update, event
+from sqlalchemy.exc import IllegalStateChangeError
 from sqlalchemy.orm import Session
 
 # Per-session boundary state. This lives on ``session.info`` rather than a
@@ -88,18 +91,97 @@ def _blame_location() -> str | None:
     nor SQLAlchemy — that is the application code that made the write, whether
     it happens to live in a project checkout or under site-packages in a real
     deployment.
+
+    Under an ``AsyncSession``, that walk alone comes up empty: SQLAlchemy runs
+    the flush on a greenlet it spawns for the occasion, and a greenlet's own
+    frame chain stops at its entry point rather than continuing onto whatever
+    called into it. The application coroutine that awaited the write is real,
+    but it is sitting on the *parent* greenlet's stack, not this one — so the
+    ordinary walk has to hand off to ``_blame_across_greenlets`` to find it.
     """
-    frame = inspect.currentframe()
+    return _blame_from(inspect.currentframe()) or _blame_across_greenlets()
+
+
+def _blame_from(frame: Any) -> str | None:
+    """The existing walk, starting at a frame the caller chose."""
     while frame is not None:
         filename = frame.f_code.co_filename
         if not _is_own_frame(filename) and not _is_sqlalchemy_frame(frame):
-            try:
-                where = Path(filename).resolve().relative_to(Path.cwd())
-            except ValueError:
-                where = Path(filename)
+            where = _readable_path(filename)
             return f"{where}:{frame.f_lineno} ({frame.f_code.co_qualname})"
         frame = frame.f_back
     return None
+
+
+def _readable_path(filename: str) -> Path:
+    """The shortest path that still identifies the file — relative to the
+    working directory when it sits underneath it, absolute otherwise."""
+    try:
+        return Path(filename).resolve().relative_to(Path.cwd())
+    except ValueError:
+        return Path(filename)
+
+
+def _blame_across_greenlets() -> str | None:
+    """Where the write came from when the flush is running under AsyncSession.
+
+    SQLAlchemy runs the synchronous ORM work in a greenlet it spawns, and a
+    greenlet's ``f_back`` chain ends at that greenlet's own entry point -- the
+    application coroutine that awaited the write is on the *parent* greenlet's
+    stack, which the ordinary walk cannot reach. Left unhandled, every async
+    guard message would print "Add @transactional to the function at the
+    location above" with no location above it: the advice would name a place
+    the reader cannot see.
+
+    ``greenlet`` is read out of ``sys.modules`` rather than imported. It is
+    SQLAlchemy's async-only dependency, and the synchronous half of this
+    package must not acquire an import for a fallback it never takes. If it is
+    not loaded, no async work is in flight and there is nothing to find.
+    """
+    greenlet = sys.modules.get("greenlet")
+    if greenlet is None:
+        return None
+    parent = getattr(greenlet.getcurrent(), "parent", None)
+    while parent is not None:
+        where = _blame_from(parent.gr_frame)
+        if where is not None:
+            return where
+        parent = getattr(parent, "parent", None)
+    return None
+
+
+# Appended to a decorator-time ``where:`` so it cannot be read as the call
+# site. The guard's own ``where:`` names the line that made the write; these
+# refusals fire before the body runs and can only name where the boundary is
+# declared, which is a different place and usually a different file.
+_DECLARATION_SUFFIX = " — where the boundary is declared, not the call site"
+
+
+def declaration_site(func: Callable[..., Any]) -> str:
+    """``path:line (Qualname)`` for the function a decorator is refusing.
+
+    Every guard-event message carries ``path:line (function)``; the refusals
+    raised from the decorator itself used to carry a qualified name alone, so
+    the same package answered "where?" in two different formats and the shorter
+    one read as degraded. A decorator genuinely cannot know the caller's line —
+    but it knows exactly where the function it wraps is declared, which is the
+    line the reader has to edit anyway (the decorator is on it).
+
+    Read from ``__code__`` rather than through ``inspect.getsourcelines``: no
+    source file has to be readable at runtime, and a deployment that ships only
+    ``.pyc`` still gets an answer. ``co_firstlineno`` on a decorated function is
+    the first decorator's line, which is the boundary declaration itself.
+
+    Falls back to the qualified name alone for anything without a ``__code__``
+    — a callable object, a ``functools.partial``, a mock in a unit test — so a
+    stand-in can never turn a refusal into an ``AttributeError``.
+    """
+    name = getattr(func, "__qualname__", None) or repr(func)
+    code = getattr(func, "__code__", None)
+    if code is None:
+        return f"{name}{_DECLARATION_SUFFIX}"
+    where = _readable_path(code.co_filename)
+    return f"{where}:{code.co_firstlineno} ({name}){_DECLARATION_SUFFIX}"
 
 
 FIX_LABEL = "fix: "
@@ -166,7 +248,19 @@ def install_boundary_guard(session: Session) -> None:
     never trigger this event, so a static check has to cover that gap. The
     runtime guard and the static check together leave no hole, and this is
     the line between what each one is responsible for.
+
+    Handed an ``AsyncSession``, this attaches to the plain ``Session`` it
+    drives (``.sync_session``). That is the whole async adaptation: an
+    AsyncSession carries no ORM events of its own -- every one of the four
+    write shapes above fires on the Session underneath, including the bulk
+    shape, which is reachable through ``await session.run_sync(...)``. Nothing
+    else needs adjusting, because ``.info`` is the *same dict* on both objects,
+    so the boundary state these listeners read is shared already -- including
+    the GUARDED flag right below, which therefore dedups correctly no matter
+    which of the two objects a caller passes in.
     """
+    if is_async_session(session):
+        session = session.sync_session
     if session.info.get(GUARDED):
         return
     session.info[GUARDED] = True
@@ -370,7 +464,7 @@ def _reject_if_outside_boundary(
     # the flush in progress before any SQL for it is issued, so it undoes
     # exactly the state this event was about to flush.
     if dispose:
-        session.rollback()
+        _dispose_rejected_state(session)
     raise BoundaryError(
         format_message(
             f"A write happened outside a transaction boundary ({kind}). "
@@ -381,6 +475,37 @@ def _reject_if_outside_boundary(
             where=where,
         )
     )
+
+
+def _dispose_rejected_state(session: Session) -> None:
+    """Discard the write this guard just rejected, whichever call triggered
+    the flush.
+
+    ``session.rollback()`` is the disposal — see the comment at the call site
+    for why the state must not be left behind at all. It is illegal from one
+    place the guard fires from, though. ``session.commit()`` flushes from
+    inside ``SessionTransaction._prepare_impl()``, and a ``rollback()`` there
+    raises ``IllegalStateChangeError`` **before** the ``BoundaryError`` below
+    is ever constructed: the caller got a SQLAlchemy state-machine error naming
+    ``txbound/_guard.py`` instead of the message that tells them what they did.
+    And it disposed of nothing — a failed ``_prepare_impl`` leaves
+    ``session.new`` exactly as it was, so the rejected write stayed on the
+    session and rode out on the next commit. That shape is
+    ``session.add(...)`` followed by ``session.commit()``, which is the first
+    thing anyone tries after installing this package.
+
+    ``expunge_all()`` is the fallback rather than the default because it says
+    less: it detaches every instance from the session without touching
+    transaction state, so it works from inside ``_prepare_impl``, but it also
+    leaves the transaction open for the caller to unwind. Where ``rollback()``
+    is legal it remains the disposal, unchanged. Both empty
+    ``session.new``/``dirty``/``deleted``, which is what "the rejected write
+    does not survive" means here.
+    """
+    try:
+        session.rollback()
+    except IllegalStateChangeError:
+        session.expunge_all()
 
 
 def looks_like_session(obj: object) -> bool:
@@ -406,6 +531,23 @@ def looks_like_session(obj: object) -> bool:
     return all(hasattr(obj, name) for name in ("info", "commit", "rollback"))
 
 
+def looks_like_async_session(obj: object) -> bool:
+    """Duck-type check for "is this something the async decorators can drive".
+
+    A real ``AsyncSession`` passes. So does anything carrying ``sync_session``
+    alongside ``info``/``commit``/``rollback`` -- the shape a unit test's mock
+    has to present anyway, since the async decorators reach through
+    ``.sync_session`` for every piece of state they touch. A plain ``Session``
+    does **not** pass: it has no ``sync_session``, which is exactly the
+    difference that makes ``await session.commit()`` fail on it.
+    """
+    if is_async_session(obj):
+        return True
+    return all(
+        hasattr(obj, name) for name in ("sync_session", "info", "commit", "rollback")
+    )
+
+
 def is_async_session(obj: object) -> bool:
     """Is this a SQLAlchemy ``AsyncSession`` (or a subclass of it)?
 
@@ -413,10 +555,11 @@ def is_async_session(obj: object) -> bool:
     that lives in ``sqlalchemy.ext.asyncio``, instead of
     ``isinstance(obj, AsyncSession)``. The latter needs
     ``from sqlalchemy.ext.asyncio import AsyncSession`` at module import
-    time — and this package has no other reason to load the asyncio
-    extension. Async is not supported this release; paying an extra import
-    (and the coupling that comes with it) just to reject its one class isn't
-    worth it, so this walks the MRO by name instead.
+    time, and this module is the synchronous half of the package — it must
+    keep working, with this exact check, for a caller who never installed
+    the asyncio extras and never will. Walking the MRO by name answers "is
+    this an AsyncSession" without ever importing the class it is asking
+    about.
     """
     for cls in type(obj).__mro__:
         if cls.__name__ == "AsyncSession" and cls.__module__.startswith(
