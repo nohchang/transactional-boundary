@@ -1,0 +1,67 @@
+name: Bug report
+description: Something behaves differently from what the README promises
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A boundary bug is almost always about a specific engine and driver.
+        The fields below are what makes it reproducible rather than debatable.
+
+  - type: input
+    id: version
+    attributes:
+      label: txbound version
+      placeholder: "1.0.1 — python -c 'import txbound; print(txbound.__version__)'"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Database engine
+      options:
+        - PostgreSQL
+        - MySQL
+        - MariaDB
+        - SQLite
+        - Other (say which below)
+    validations:
+      required: true
+
+  - type: input
+    id: driver
+    attributes:
+      label: Driver and SQLAlchemy version
+      placeholder: "psycopg2 2.9.9, SQLAlchemy 2.0.51"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: world
+    attributes:
+      label: Sync or async
+      options:
+        - "txbound (sync)"
+        - "txbound.asyncio"
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Smallest reproduction
+      description: >-
+        Ideally a single file that creates an engine, installs the guard and
+        shows the wrong outcome. What matters most is what committed and what
+        did not.
+      render: python
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected, and what happened
+    validations:
+      required: true
