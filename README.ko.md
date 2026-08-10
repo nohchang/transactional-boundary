@@ -689,28 +689,43 @@ session.commit()  # txbound: ignore[manual-session-control] — 워커가 소유
       pass_filenames: false
 ```
 
-## 다른 패키지와의 차이
+## 이 패키지가 하지 않는 것
 
-PyPI 에 Spring 스타일 트랜잭션 패키지가 둘 더 있다. 서로 다른 것을 노리는
-패키지들이다 — 사실만 적으니 직접 판단하라:
+어디서 멈추는지를 아는 것은 무엇을 하는지 아는 것만큼의 값어치가 있다.
 
-|  | `sqlalchemy-transactional` | `transactional-sqlalchemy` | **this package** |
-|---|---|---|---|
-| Session style | async only | sync + async | **sync + async** |
-| Propagation | REQUIRED, REQUIRES_NEW | REQUIRED, REQUIRES_NEW, NESTED | REQUIRED, REQUIRES_NEW |
-| Write outside a boundary | silently lost | silently lost | **`BoundaryError`** |
-| Joined inner boundary | — | opt-in via `NESTED` | **savepoint-isolated automatically** |
-| Read-only boundaries | — | — | **writes rejected** |
-| Static checks | — | — | **8 rules, pre-commit/CI** |
+- **전파 모드는 다섯이 아니라 둘이다.** REQUIRED와 REQUIRES_NEW. MANDATORY,
+  SUPPORTS, NEVER, NOT_SUPPORTED는 없고, **명시적 NESTED도 없다** — 조인된 내부
+  경계는 항상 savepoint 안에서 돌고, 그건 끌 수 있는 것이 아니다.
+- **재시도하지 않는다.** 교착이나 직렬화 실패는 그대로 올라간다. 어떤 작업이
+  반복해도 안전한지는 호출자의 판단이고, 데코레이터가 짐작해서 반복하면 데이터베이스
+  밖의 부수효과까지 반복된다. MySQL과 MariaDB에서는 이 "그대로 올라간다"가 항상
+  이 문장이 암시하는 곳에서 일어나지는 않는다 — 아래 InnoDB 교착 항목을 참고.
+- **after-commit 훅이 없다.** 아웃박스 행과 이벤트 발행은 이 패키지의 일이 아니다.
+  경계는 커밋에서 끝난다.
+- **데이터베이스는 하나다.** 멀티 DB 라우팅도, 2단계 커밋도, 분산 트랜잭션도 없다.
+- **세션은 당신 것이다.** 진입점이 만들고, 수명을 소유하고, 닫는다. 이 패키지가
+  정하는 것은 *언제 커밋되는가*뿐이다.
+- **세션을 우회하는 쓰기는 런타임 가드에 보이지 않는다.** 날 `engine.connect()`는
+  가드가 듣는 ORM 이벤트를 하나도 발생시키지 않는다. 그 영역은 정적 검사기의 몫이다
+  — rule 5, `raw-connection`.
+- **MySQL과 MariaDB에서는 조인된 경계 안의 교착이 바깥의 작업까지 조용히
+  잃는다.** InnoDB는 교착 시 트랜잭션 전체를 롤백하며 모든 savepoint를 함께
+  파기한다. 그래서 정작 실패하는 것은 조인된 호출 자신의
+  `ROLLBACK TO SAVEPOINT`이고 — 에러 1305, *SAVEPOINT … does not exist* —
+  그것이 교착 에러를 덮어써서 바깥은 교착을 보지도 못한다. 이어지는 바깥의
+  `commit()`은 아무것도 던지지 않는다. 커밋할 트랜잭션이 남아 있지 않기
+  때문이고, **바깥이 직접 한 쓰기도 함께 사라진다.** 내부 실패를 삼킨 호출자는
+  — 문서가 지원한다고 적어둔 바로 그 행동이다 — 자기 쓰기가 커밋됐다고 믿고
+  떠난다. 어떤 라이브러리도 막을 수 없다: 이 패키지가 제어를 넘겨받기 전에
+  savepoint가 이미 사라져 있다.
+  `test_a_deadlock_in_a_joined_boundary_hollows_the_outer_commit`이 검증한다.
+  [검증된 조합](#검증된-조합)을 참고.
 
-`sqlalchemy-transactional` 1.0.3, `transactional-sqlalchemy` 0.1.9 기준
-(2026-08 비교).
-
-이 패키지 열에 적힌 것은 전부 양쪽 세계에서 그대로 성립한다. 런타임 가드,
-합류한 안쪽 경계의 자동 savepoint 격리, `read_only` 경계 안 쓰기의 거부는
-`AsyncSession` 아래에서도 `Session` 아래에서와 똑같이 동작하고, 여덟 개의 정적
-규칙 중 둘은 async 코드를 위해 존재한다. `txbound.asyncio` 는 축소판이 아니라
-같은 어휘를 await 하는 것이다.
+같은 문제를 다르게 푸는 패키지가 둘 더 있다:
+[`sqlalchemy-transactional`](https://pypi.org/project/sqlalchemy-transactional/),
+[`transactional-sqlalchemy`](https://pypi.org/project/transactional-sqlalchemy/).
+직접 읽고 판단하시길 — 남의 동작을 여기 적어두면 그쪽이 릴리스하는 순간 낡은 말이
+되고, 이웃에 대한 낡은 주장은 없느니만 못하다.
 
 ## 요구사항
 
@@ -722,6 +737,72 @@ PyPI 에 Spring 스타일 트랜잭션 패키지가 둘 더 있다. 서로 다�
   async 드라이버 (`asyncpg`, `aiosqlite`, …) 를 더하면 된다. 동기 전용 스택에는
   아무것도 필요 없다: 동기 쪽 코드는 `sqlalchemy.ext.asyncio` 를 import 하지
   않는다.
+
+### 검증된 조합
+
+아래 모든 행은 CI의 스텝 하나에 대응하고, 각 스텝은 자기 테스트가 skip되면
+빌드를 실패시킨다 — SQLite 행은 예외다: 그 테스트들은 `skipif`가 전혀 없어서
+처음부터 skip될 수가 없고, CI의 skip 감시가 실제로 지켜보는 것은 그 행 뒤에서
+SQLite로 도는 조합 매트릭스 파일들이다. "될 것이다"를 근거로 올라간 행은 없다.
+
+| 엔진 | 드라이버 | 동기 | 비동기 | 비고 |
+|---|---|---|---|---|
+| SQLite 3 | 내장 / `aiosqlite` | ✓ | ✓ | 드라이버에게서 BEGIN 제어를 가져와야 한다 — [SQLite](#sqlite-begin-제어를-드라이버에게서-가져오기) 참고. savepoint 계약이 여기서는 틀린 이유로 통과하므로 CI는 PostgreSQL로 증명한다 |
+| PostgreSQL 16 | `psycopg2` | ✓ | — | |
+| PostgreSQL 16 | `psycopg` (3) | ✓ | — | 동기 전용 — 비동기 계약은 이 드라이버가 아니라 `asyncpg`로 돈다 |
+| PostgreSQL 16 | `asyncpg` | — | ✓ | |
+| MySQL 8 | `PyMySQL` / `aiomysql` | ✓ | ✓ | 모든 경계 계약이 성립한다. 예외 하나 — 조인된 경계 안의 교착은 바깥의 쓰기를 조용히 잃는다: [이 패키지가 하지 않는 것](#이-패키지가-하지-않는-것) 참고. `lock_timeout`은 경고한다. 이를 지키는 것은 PostgreSQL뿐 |
+| MariaDB 11 | `PyMySQL` / `aiomysql` | ✓ | ✓ | MySQL과 동일 |
+
+- **Python:** 3.11, 3.12, 3.13, 3.14 — 각 버전의 상위 EOL까지 매트릭스에 남는다.
+- **SQLAlchemy:** 2.x, 하한 `2.0`. 이 하한은 가정이 아니라 실측이다 — 다만
+  **Python 3.11에서**, 그리고 **PostgreSQL과 MySQL에 대해서만**이다: CI가
+  그 자리에서 정확히 `2.0.0`을 설치해 전체 스위트를 돌린다. MariaDB는 MySQL과
+  같은 dialect를 쓰고 같은 잡 앞쪽 단계에서 이미 최신 SQLAlchemy로 전체 실행을
+  거쳤으므로, 하한 스텝은 그것을 다시 하지 않는다. 프리릴리스 실행도 매
+  빌드마다 하지만, 그것이 빌드를 막지는 않는다. 별개로: `2.0.16` 미만의
+  SQLAlchemy는 Python 3.12 이상에서 import 시점에 `DeprecationWarning`을
+  낸다 (`sqlalchemy.sql.sqltypes.Interval`이 클래스 정의 시점에 폐기된
+  `datetime.utcfromtimestamp`를 호출한다) — 그 자체로는 무해하고, 경고를
+  에러로 바꾸는 프로젝트에서만 치명적이다. 당신의 프로젝트가 그렇고 Python
+  3.12 이상을 쓴다면 SQLAlchemy `2.0.16` 이상을 쓰시라. 그 밖의 경우는 실측된
+  하한에 그대로 있어도 된다. 이것이 의존성 선언을 바꾸지는 않는다 — 여전히
+  `sqlalchemy>=2.0`이다.
+
+이 표에 없는 엔진은 지원하지 않는 것이라기보다 **측정되지 않은 것**이다 — 실패한다고
+주장하지 않는다. 돌려보셨다면 무슨 일이 있었는지 이슈로 알려주시는 것이 가장 도움이
+된다.
+
+## 안정성
+
+**SemVer가 무엇을 덮는가.** 공개 API는 `txbound`와 `txbound.asyncio`가 `__all__`로
+내보내는 것이다. 밑줄 모듈(`txbound._core`, `txbound._guard`, …)을 통해 닿는 것은
+내부 구현이고 어느 릴리스에서든 바뀔 수 있다.
+
+**정적 검사기의 findings는 덮지 않는다.** 규칙이 더 보게 되면 바뀌지 않은 코드에서
+초록이던 빌드가 빨개진다 — 0.2.0에서 1.0.0 사이에 실제로 그랬고, 네 개 규칙이
+이전에 보고하지 않던 곳에서 보고하기 시작했다. 규칙 변경은 minor 릴리스로 나가며,
+그때마다 무엇이 새로 보고되고 왜인지를 CHANGELOG에 별도로 적는다. 새 finding이
+당신의 코드에서 틀렸다면 `# txbound: ignore[rule-name]`이 탈출구이고, 그에 대한
+이슈는 받을 가치가 있다.
+
+**폐기.** 없어질 것은 제거 전 최소 한 번의 minor 릴리스 동안 `DeprecationWarning`을
+내고, CHANGELOG가 무엇이 대신하는지 적는다.
+
+**지원 기간.** 각 파이썬 버전은 상위 EOL까지 테스트 매트릭스에 남는다. SQLAlchemy는
+[검증된 조합](#검증된-조합)의 하한부터 2.x 전 범위를 지원한다.
+
+**설치한 것을 검증하려면.** 릴리스는 GitHub Actions에서 PyPI의 trusted publishing으로
+발행되며 — 유출될 API 토큰이 존재하지 않는다 — 아티팩트에는 PEP 740 provenance
+attestation이 붙는다. 검증은
+[`pypi-attestations`](https://pypi.org/project/pypi-attestations/) 도구로 한다
+(`pip install pypi-attestations`):
+
+```bash
+python -m pypi_attestations verify pypi \
+  --repository https://github.com/nohchang/transactional-boundary \
+  <내려받은-파일>
+```
 
 ## License
 

@@ -713,29 +713,48 @@ so both the human format and the machine format fail a build. Pre-commit:
       pass_filenames: false
 ```
 
-## How this differs
+## What this does not do
 
-Two other Spring-style transaction packages exist on PyPI. They aim at
-different things — facts only, judge for yourself:
+Knowing where a package stops is worth as much as knowing what it does.
 
-|  | `sqlalchemy-transactional` | `transactional-sqlalchemy` | **this package** |
-|---|---|---|---|
-| Session style | async only | sync + async | **sync + async** |
-| Propagation | REQUIRED, REQUIRES_NEW | REQUIRED, REQUIRES_NEW, NESTED | REQUIRED, REQUIRES_NEW |
-| Write outside a boundary | silently lost | silently lost | **`BoundaryError`** |
-| Joined inner boundary | — | opt-in via `NESTED` | **savepoint-isolated automatically** |
-| Read-only boundaries | — | — | **writes rejected** |
-| Static checks | — | — | **8 rules, pre-commit/CI** |
+- **Two propagation modes, not five.** REQUIRED and REQUIRES_NEW. There is no
+  MANDATORY, SUPPORTS, NEVER or NOT_SUPPORTED, and **no explicit NESTED**: a
+  joined inner boundary always runs inside a savepoint, and that is not
+  something you can turn off.
+- **No retries.** A deadlock or a serialization failure raises. Deciding
+  whether an operation is safe to repeat is the caller's, and a decorator that
+  guessed would repeat side effects that are not in the database. On MySQL and
+  MariaDB that raise does not always surface where this sentence implies — see
+  the InnoDB deadlock bullet below.
+- **No after-commit hook.** Outbox rows and event publishing are not this
+  package's business. The boundary ends at the commit.
+- **One database.** No multi-database routing, no two-phase commit, no
+  distributed transactions.
+- **The session is yours.** The entrypoint creates it, owns its lifetime and
+  closes it. This package decides only *when the work is committed*.
+- **Writes that bypass the session are invisible to the runtime guard.** A raw
+  `engine.connect()` fires none of the ORM events the guard listens on. That
+  ground belongs to the static checker — rule 5, `raw-connection`.
+- **On MySQL and MariaDB, a deadlock inside a joined boundary loses the outer's
+  work silently.** InnoDB rolls the whole transaction back on a deadlock and
+  destroys every savepoint with it, so the joined call's own
+  `ROLLBACK TO SAVEPOINT` is what fails — error 1305, *SAVEPOINT … does not
+  exist* — and it supersedes the deadlock error before the outer ever sees it.
+  The outer's `commit()` then raises nothing at all, because there is no
+  transaction left to commit, and **the outer's own writes are gone too.** A
+  caller that swallows the inner's failure — the documented, supported thing to
+  do — walks away believing its own write committed. No library can prevent
+  this; the savepoint is gone before this package is handed control. Verified
+  by `test_a_deadlock_in_a_joined_boundary_hollows_the_outer_commit`. See
+  [Verified combinations](#verified-combinations).
 
-Compared against `sqlalchemy-transactional` 1.0.3 and
-`transactional-sqlalchemy` 0.1.9 (2026-08).
-
-Everything in this package's column holds in both worlds. The runtime guard,
-the automatic savepoint isolation of a joined inner boundary and the rejection
-of a write inside a `read_only` boundary all work the same under an
-`AsyncSession` as under a `Session`, and two of the eight static rules exist
-specifically for async code. `txbound.asyncio` is the same vocabulary awaited,
-not a reduced subset.
+Two other packages solve this problem differently:
+[`sqlalchemy-transactional`](https://pypi.org/project/sqlalchemy-transactional/)
+and
+[`transactional-sqlalchemy`](https://pypi.org/project/transactional-sqlalchemy/).
+Read them and judge for yourself — describing someone else's behaviour here
+would go stale the moment they release, and a stale claim about a neighbour is
+worth less than nothing.
 
 ## Requirements
 
@@ -746,6 +765,78 @@ not a reduced subset.
   own `asyncio` extra and therefore `greenlet`, plus an async driver of your
   choice (`asyncpg`, `aiosqlite`, …). A sync-only stack needs none of it:
   nothing in the synchronous half imports `sqlalchemy.ext.asyncio`.
+
+### Verified combinations
+
+Every row below is a step in CI, and every step fails the build if its tests
+skip — except SQLite's: those tests carry no `skipif` at all, so they cannot
+skip in the first place; what CI's skip-guard actually watches behind that row
+is the combination-matrix files that run on SQLite. Nothing is listed here on
+the strength of "it should work".
+
+| Engine | Driver | Sync | Async | Notes |
+|---|---|---|---|---|
+| SQLite 3 | built-in / `aiosqlite` | ✓ | ✓ | Needs BEGIN control taken from the driver — see [SQLite](#sqlite-take-begin-control-away-from-the-driver). The savepoint contract passes here for the wrong reasons, so CI proves it on PostgreSQL |
+| PostgreSQL 16 | `psycopg2` | ✓ | — | |
+| PostgreSQL 16 | `psycopg` (3) | ✓ | — | Synchronous only — the async contracts run on `asyncpg`, not on this driver |
+| PostgreSQL 16 | `asyncpg` | — | ✓ | |
+| MySQL 8 | `PyMySQL` / `aiomysql` | ✓ | ✓ | Every boundary contract holds, with one exception: a deadlock inside a joined boundary loses the outer's writes silently — see [What this does not do](#what-this-does-not-do). `lock_timeout` warns; only PostgreSQL honours it |
+| MariaDB 11 | `PyMySQL` / `aiomysql` | ✓ | ✓ | Same as MySQL |
+
+- **Python:** 3.11, 3.12, 3.13, 3.14 — each in the matrix until its upstream
+  end of life.
+- **SQLAlchemy:** 2.x, floor `2.0`. That floor is measured, not assumed — but
+  only on **Python 3.11**, and only against **PostgreSQL and MySQL**: CI
+  installs exactly `2.0.0` there and runs the whole suite against it.
+  MariaDB shares MySQL's dialect and already got a full run at the newest
+  SQLAlchemy earlier in the same job, so the floor step does not repeat it. A
+  pre-release run also happens on every build, and never blocks one.
+  Separately: SQLAlchemy below `2.0.16` emits a `DeprecationWarning` at import
+  on Python 3.12 and newer (`sqlalchemy.sql.sqltypes.Interval` evaluates the
+  now-deprecated `datetime.utcfromtimestamp` at class-definition time) —
+  harmless by itself, and fatal only if your own project turns warnings into
+  errors. If yours does and you run Python 3.12+, use SQLAlchemy `2.0.16` or
+  newer; everyone else can stay at the measured floor. This does not change
+  the dependency declaration, which stays `sqlalchemy>=2.0`.
+
+An engine that is not in this table is not unsupported so much as **unmeasured** —
+nothing here claims it fails. If you run one, an issue reporting what happened
+is the most useful thing you can send.
+
+## Stability
+
+**What SemVer covers here.** The public API is what `txbound` and
+`txbound.asyncio` export in `__all__`. Anything reached through an underscored
+module (`txbound._core`, `txbound._guard`, …) is internal and may change in any
+release.
+
+**The static checker's findings are not covered.** A rule that learns to see
+more will turn a green build red on unchanged code — that already happened
+between 0.2.0 and 1.0.0, where four rules reported where they previously did
+not. Rule changes ship in minor releases, and every one of them gets a callout
+in the changelog naming what newly reports and why. If a new finding is wrong
+on your code, `# txbound: ignore[rule-name]` is the escape, and an issue about
+it is worth filing.
+
+**Deprecation.** Anything on its way out raises a `DeprecationWarning` for at
+least one full minor release before it is removed, and the changelog says what
+replaces it.
+
+**Support window.** Each Python version stays in the test matrix until its
+upstream end of life. SQLAlchemy 2.x is supported from the floor in
+[Verified combinations](#verified-combinations) upward.
+
+**Verifying what you installed.** Releases are published from GitHub Actions
+through PyPI's trusted publishing — no API token exists to leak — and the
+artifacts carry a PEP 740 provenance attestation, verifiable with the
+[`pypi-attestations`](https://pypi.org/project/pypi-attestations/) tool
+(`pip install pypi-attestations`):
+
+```bash
+python -m pypi_attestations verify pypi \
+  --repository https://github.com/nohchang/transactional-boundary \
+  <downloaded-file>
+```
 
 ## License
 
